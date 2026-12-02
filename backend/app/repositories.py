@@ -197,6 +197,13 @@ class ExperimentRepository:
         documents = await self.votes.find({"session_id": session_id, "candidate": {"$ne": None}}).to_list()
         return [VoteDocument.model_validate(document) for document in documents]
 
+    async def voted_rounds(self, session_id: ObjectId, player: Player) -> list[Round]:
+        documents = await self.votes.find(
+            {"session_id": session_id, "voter": player, "candidate": {"$ne": None}},
+            projection={"round": 1, "_id": 0},
+        ).sort("round").to_list()
+        return [document["round"] for document in documents]
+
     async def final_result(self, session_id: ObjectId) -> ResultDocument | None:
         document = await self.results.find_one({"_id": session_id})
         return ResultDocument.model_validate(document) if document else None

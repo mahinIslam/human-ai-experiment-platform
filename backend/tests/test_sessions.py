@@ -126,7 +126,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(public), {"session_id", "phase", "phase_deadline_at", "revision", "players"})
         self.assertEqual(public["players"], ("A", "B", "C"))
         self.assertEqual(set(joined.model_dump()), {"player", "session", "token"})
-        self.assertEqual(set(returning.model_dump()), {"player", "session"})
+        self.assertEqual(set(returning.model_dump()), {"player", "session", "voted_rounds"})
 
     async def test_mongodb_enforces_unique_session_slot_vote_and_result(self):
         await self.service.initialize(configuration())
@@ -389,6 +389,8 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             )
             with self.assertRaises(TimeoutError):
                 await asyncio.wait_for(observer.recv(), timeout=0.1)
+            self.assertEqual((await self.service.reconnect(first.token)).voted_rounds, [1])
+            self.assertEqual((await self.service.reconnect(second.token)).voted_rounds, [])
             await voter.send(json.dumps({**command, "candidate": "C"}))
             self.assertEqual(json.loads(await asyncio.wait_for(voter.recv(), timeout=2))["code"], "duplicate_vote")
             await self.expire_now()

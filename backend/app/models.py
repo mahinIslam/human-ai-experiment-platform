@@ -121,6 +121,10 @@ class JoinResponse(ParticipantSession):
     token: str
 
 
+class ReconnectResponse(ParticipantSession):
+    voted_rounds: list[Round]
+
+
 class ReconnectRequest(BaseModel):
     token: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
 

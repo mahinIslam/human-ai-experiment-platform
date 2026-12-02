@@ -1,32 +1,75 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef } from 'react';
+import { Discussion, Results, Voting, Waiting, Welcome } from './ExperimentScreens.jsx';
+import { Icon } from './experimentUi.jsx';
+import { useDeadline, useExperiment } from './useExperiment.js';
+import './experiment.css';
 
 export default function App() {
-  const [status, setStatus] = useState('Checking backend and database…');
+  const experiment = useExperiment();
+  const { participant, connection, restoring, busy, error, notice } = experiment;
+  const session = participant?.session;
+  const player = participant?.player;
+  const phase = session?.phase;
+  const seconds = useDeadline(session?.phase_deadline_at, experiment.serverOffset);
+  const round = phase?.startsWith('round_2') ? 2 : 1;
+  const disabled = connection !== 'connected' || seconds === 0;
+  const view = useRef(null);
+  const screen = phase ?? (restoring ? 'restoring' : 'welcome');
 
   useEffect(() => {
-    const request = new AbortController();
+    view.current?.querySelector('h1')?.focus({ preventScroll: true });
+  }, [screen]);
 
-    async function checkHealth() {
-      try {
-        const response = await fetch('/api/health', { signal: request.signal });
-        const health = await response.json();
-        if (!response.ok || health.status !== 'ok' || health.database !== 'connected') {
-          throw new Error('Unhealthy response');
-        }
-        setStatus('Backend and MongoDB are connected.');
-      } catch {
-        if (!request.signal.aborted) setStatus('Backend or MongoDB is unavailable.');
-      }
-    }
-
-    checkHealth();
-    return () => request.abort();
-  }, []);
+  let content;
+  if (restoring) {
+    content = (
+      <section className="surface centered loading">
+        <h1 tabIndex="-1">Restoring your session</h1>
+        <p className="intro" role="status">Connecting to the experiment…</p>
+      </section>
+    );
+  } else if (phase === 'waiting') {
+    content = <Waiting player={player} players={session.players} />;
+  } else if (phase?.endsWith('_discussion')) {
+    content = <Discussion key={phase} round={round} seconds={seconds} messages={session.messages}
+      player={player} disabled={disabled} onSend={(text) => experiment.send('chat', round, { text })} />;
+  } else if (phase?.endsWith('_voting')) {
+    content = <Voting key={phase} round={round} seconds={seconds} player={player}
+      players={session.players} disabled={disabled} voted={experiment.votedRounds.includes(round)}
+      pending={experiment.pendingRound === round}
+      onVote={(candidate) => experiment.send('vote', round, { candidate })} />;
+  } else if (phase === 'results') {
+    content = <Results result={session.result} players={session.players} busy={busy} onStartNew={experiment.startNew} />;
+  } else {
+    content = <Welcome busy={busy} onJoin={experiment.join} />;
+  }
 
   return (
-    <main>
-      <h1>Human–AI Experiment Platform</h1>
-      <p role="status">{status}</p>
-    </main>
+    <>
+      <header className="masthead">
+        <div className="masthead-inner">
+          <div className="brand"><span className="brand-mark"><Icon name="people" /></span>Group Decision Experiment</div>
+          {player && <span className="identity">Player {player} <span>· You</span></span>}
+        </div>
+      </header>
+      <main className="page" ref={view}>
+        {connection === 'reconnecting' && (
+          <div className="banner" role="status">
+            <span>Connection interrupted. Reconnecting…</span>
+            <button type="button" className="text-button" onClick={experiment.reconnect}>Retry now</button>
+          </div>
+        )}
+        {connection === 'replaced' && (
+          <div className="banner" role="status">
+            <span>This session is open in another tab.</span>
+            <button type="button" className="text-button" onClick={experiment.reconnect}>Resume here</button>
+          </div>
+        )}
+        {participant && connection === 'connecting' && <p className="banner" role="status">Connecting to live updates…</p>}
+        {notice && <p className="banner" role="status">{notice}</p>}
+        {error && <p className="banner banner-error" role="alert">{error}</p>}
+        {content}
+      </main>
+    </>
   );
 }

@@ -3,7 +3,7 @@ from typing import Annotated
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
-from .models import JoinResponse, NewExperimentRequest, ParticipantSession, PublicSession, ReconnectRequest
+from .models import JoinResponse, NewExperimentRequest, PublicSession, ReconnectRequest, ReconnectResponse
 from .sessions import ActionRejected, InvalidParticipantToken, SessionFull, SessionService
 
 router = APIRouter(prefix="/api/session", tags=["session"])
@@ -31,7 +31,7 @@ async def join(sessions: Sessions) -> JoinResponse:
 
 
 @router.post("/reconnect")
-async def reconnect(body: ReconnectRequest, sessions: Sessions) -> ParticipantSession:
+async def reconnect(body: ReconnectRequest, sessions: Sessions) -> ReconnectResponse:
     try:
         return await sessions.reconnect(body.token)
     except InvalidParticipantToken:

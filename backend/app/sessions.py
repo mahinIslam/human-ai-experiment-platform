@@ -21,6 +21,7 @@ from .models import (
     PublicMessage,
     PublicResult,
     PublicSession,
+    ReconnectResponse,
     Round,
     SessionDocument,
     SessionSnapshot,
@@ -161,9 +162,13 @@ class SessionService:
             self._connections.broadcast(snapshot)
             return JoinResponse(player=slot.player, token=token, session=snapshot)
 
-    async def reconnect(self, token: str) -> ParticipantSession:
+    async def reconnect(self, token: str) -> ReconnectResponse:
         async with self._lock:
-            return await self._authenticate_locked(token)
+            participant = await self._authenticate_locked(token)
+            rounds = await self.repository.voted_rounds(
+                ObjectId(participant.session.session_id), participant.player
+            )
+            return ReconnectResponse(player=participant.player, session=participant.session, voted_rounds=rounds)
 
     async def connect(self, token: str) -> ParticipantConnection:
         async with self._lock:
