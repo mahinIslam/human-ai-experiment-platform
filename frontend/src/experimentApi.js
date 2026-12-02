@@ -1,3 +1,5 @@
+const apiOrigin = import.meta.env.VITE_API_ORIGIN || window.location.origin;
+
 export class RequestError extends Error {
   constructor(status, message) {
     super(message);
@@ -7,15 +9,15 @@ export class RequestError extends Error {
 
 export async function sessionRequest(action, body, signal) {
   const started = Date.now();
-  const response = await fetch(`/api/session/${action}`, {
+  const response = await fetch(new URL(`/api/session/${action}`, apiOrigin), {
     method: 'POST',
     headers: body ? { 'Content-Type': 'application/json' } : undefined,
     body: body ? JSON.stringify(body) : undefined,
     signal,
     cache: 'no-store',
   });
-  const serverDate = Date.parse(response.headers.get('Date'));
-  const serverOffset = Number.isFinite(serverDate) ? serverDate + 500 - (started + Date.now()) / 2 : 0;
+  const serverTime = Number(response.headers.get('X-Experiment-Time'));
+  const serverOffset = serverTime > 0 ? serverTime - (started + Date.now()) / 2 : 0;
   const data = await response.json().catch(() => null);
   if (!response.ok || !data) {
     throw new RequestError(response.status, 'The experiment server is temporarily unavailable. Please try again.');
@@ -24,7 +26,7 @@ export async function sessionRequest(action, body, signal) {
 }
 
 export function experimentSocket() {
-  const url = new URL('/ws', window.location.href);
+  const url = new URL('/ws', apiOrigin);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   return new WebSocket(url);
 }

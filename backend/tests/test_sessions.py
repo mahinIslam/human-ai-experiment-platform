@@ -13,7 +13,7 @@ from bson import ObjectId
 from fastapi import FastAPI
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from app.config import ExperimentConfig
 from app.database import create_client
@@ -237,9 +237,10 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         round_two = await self.wait_for_phase("round_2_voting")
         self.assertEqual(round_two.revision, updated.revision + 1)
 
-    async def websocket_url(self):
+    async def websocket_url(self, origins=()):
         app = FastAPI()
         app.state.sessions = self.service
+        app.state.allowed_origins = origins
         app.include_router(websocket_router)
         sock = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(sock.close)
@@ -265,7 +266,8 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def read_ws_snapshot(self, ws, player, phase):
         event = json.loads(await asyncio.wait_for(ws.recv(), timeout=3))
-        self.assertEqual(set(event), {"type", "player", "session"})
+        self.assertEqual(set(event), {"type", "player", "session", "server_time_ms"})
+        self.assertIsInstance(event["server_time_ms"], int)
         self.assertEqual(event["type"], "session_snapshot")
         self.assertEqual(event["player"], player)
         state = event["session"]
@@ -285,6 +287,19 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(ConnectionClosed) as error:
                     await asyncio.wait_for(ws.recv(), timeout=2)
                 self.assertEqual(error.exception.rcvd.code, 1008)
+
+    async def test_websocket_origin_allowlist(self):
+        await self.service.initialize(configuration())
+        joined = await self.service.join()
+        origin = "https://mahinislam.github.io"
+        url = await self.websocket_url([origin])
+        for rejected in (None, "https://example.org"):
+            with self.assertRaises(InvalidStatus) as error:
+                await connect(url, origin=rejected)
+            self.assertEqual(error.exception.response.status_code, 403)
+        async with connect(url, origin=origin) as ws:
+            await ws.send(json.dumps({"type": "authenticate", "token": joined.token}))
+            await self.read_ws_snapshot(ws, "A", "waiting")
 
     async def test_websocket_replacement_reconnect_and_synchronized_snapshots(self):
         await self.service.initialize(configuration(discussion_seconds=1, voting_seconds=1))

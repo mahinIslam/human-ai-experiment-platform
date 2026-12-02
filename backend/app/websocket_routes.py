@@ -1,4 +1,5 @@
 import asyncio
+from time import time
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -35,6 +36,7 @@ async def send_snapshots(
                 return
             await websocket.send_json({
                 "type": "session_snapshot",
+                "server_time_ms": int(time() * 1000),
                 "player": connection.player,
                 "session": snapshot.model_dump(mode="json"),
             })
@@ -75,6 +77,10 @@ async def receive_actions(
 
 @router.websocket("/ws")
 async def session_socket(websocket: WebSocket) -> None:
+    origins = getattr(websocket.app.state, "allowed_origins", ())
+    if origins and websocket.headers.get("origin") not in origins:
+        await websocket.close(code=1008)
+        return
     sessions = websocket.app.state.sessions
     await websocket.accept()
     try:

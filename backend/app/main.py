@@ -5,6 +5,7 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pymongo.errors import PyMongoError
 
@@ -16,12 +17,20 @@ from .sessions import SessionService
 from .websocket_routes import router as websocket_router
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.yml"
+PRODUCTION = os.getenv("APP_ENV") == "production"
+ALLOWED_ORIGINS = [origin.strip() for origin in os.getenv("ALLOWED_ORIGINS", "").split(",") if origin.strip()]
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.config = load_config(Path(os.getenv("CONFIG_PATH", str(DEFAULT_CONFIG_PATH))))
-    client = create_client(os.getenv("MONGODB_URI", "mongodb://127.0.0.1:27017/experiment"))
+    uri = os.getenv("MONGODB_URI")
+    if PRODUCTION and (
+        not uri or not uri.startswith("mongodb+srv://")
+        or not ALLOWED_ORIGINS or any(not origin.startswith("https://") or "*" in origin for origin in ALLOWED_ORIGINS)
+    ):
+        raise RuntimeError("Production requires an Atlas URI and an explicit HTTPS origin allowlist")
+    client = create_client(uri or "mongodb://127.0.0.1:27017/experiment")
     try:
         app.state.database = client.get_default_database()
         app.state.sessions = SessionService(ExperimentRepository(app.state.database))
@@ -34,7 +43,20 @@ async def lifespan(app: FastAPI):
         await client.close()
 
 
-app = FastAPI(title="Human–AI Experiment Platform", lifespan=lifespan)
+app = FastAPI(
+    title="Human–AI Experiment Platform",
+    lifespan=lifespan,
+    openapi_url=None if PRODUCTION else "/openapi.json",
+)
+app.state.allowed_origins = ALLOWED_ORIGINS
+if ALLOWED_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=ALLOWED_ORIGINS,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type"],
+        expose_headers=["X-Experiment-Time"],
+    )
 app.include_router(session_router)
 app.include_router(websocket_router)
 

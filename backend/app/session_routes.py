@@ -1,3 +1,4 @@
+from time import time
 from typing import Annotated
 
 from bson import ObjectId
@@ -11,6 +12,7 @@ router = APIRouter(prefix="/api/session", tags=["session"])
 
 def get_sessions(request: Request, response: Response) -> SessionService:
     response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Experiment-Time"] = str(int(time() * 1000))
     return request.app.state.sessions
 
 

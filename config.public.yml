@@ -1,0 +1,7 @@
+discussion_seconds: 60
+voting_seconds: 30
+
+slot_types:
+  A: human
+  B: ai
+  C: ai

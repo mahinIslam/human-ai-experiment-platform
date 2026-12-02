@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useReducer, useRef, useState } from 'react';
 import { experimentSocket, sessionRequest } from './experimentApi.js';
 
 const TOKEN_KEY = 'group-decision-token';
@@ -23,14 +23,13 @@ function storeToken(token) {
 }
 
 export function useDeadline(deadline, serverOffset) {
-  const [now, setNow] = useState(Date.now);
+  const [, tick] = useReducer((count) => count + 1, 0);
   useEffect(() => {
     if (!deadline) return;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 200);
+    const timer = window.setInterval(tick, 200);
     return () => window.clearInterval(timer);
   }, [deadline]);
-  return deadline ? Math.max(0, Math.ceil((Date.parse(deadline) - now - serverOffset) / 1000)) : null;
+  return deadline ? Math.max(0, Math.ceil((Date.parse(deadline) - Date.now() - serverOffset) / 1000)) : null;
 }
 
 export function useExperiment() {
@@ -123,6 +122,9 @@ export function useExperiment() {
         if (event.type === 'session_snapshot') {
           window.clearTimeout(handshakeTimer);
           attempts = 0;
+          if (Number.isFinite(event.server_time_ms)) {
+            setServerOffset(event.server_time_ms - Date.now());
+          }
           applySnapshot(event.player, event.session);
           setConnection('connected');
         } else if (event.type === 'vote_accepted') {

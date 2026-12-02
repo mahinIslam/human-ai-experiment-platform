@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: mahinislam-human-ai-experiment
+    runtime: python
+    plan: free
+    region: frankfurt
+    branch: main
+    autoDeployTrigger: "off"
+    buildCommand: pip install -r backend/requirements.txt
+    startCommand: uvicorn backend.app.main:app --host 0.0.0.0 --port "$PORT" --workers 1
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.12
+      - key: APP_ENV
+        value: production
+      - key: CONFIG_PATH
+        value: config.public.yml
+      - key: ALLOWED_ORIGINS
+        value: https://mahinislam.github.io
+      - key: MONGODB_URI
+        sync: false
