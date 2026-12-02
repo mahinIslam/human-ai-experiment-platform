@@ -1,0 +1,8 @@
+discussion_seconds: 60
+voting_seconds: 30
+
+# Assign one of human or ai to each slot. At least one slot must be human.
+slot_types:
+  A: human
+  B: human
+  C: human
