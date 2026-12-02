@@ -3,11 +3,16 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.responses import JSONResponse
 from pymongo.errors import PyMongoError
 
 from .config import load_config
 from .database import create_client
+from .repositories import ExperimentRepository
+from .session_routes import router as session_router
+from .sessions import SessionService
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.yml"
 
@@ -18,12 +23,28 @@ async def lifespan(app: FastAPI):
     client = create_client(os.getenv("MONGODB_URI", "mongodb://127.0.0.1:27017/experiment"))
     try:
         app.state.database = client.get_default_database()
+        app.state.sessions = SessionService(ExperimentRepository(app.state.database))
+        await app.state.sessions.initialize(app.state.config)
         yield
     finally:
         await client.close()
 
 
 app = FastAPI(title="Human–AI Experiment Platform", lifespan=lifespan)
+app.include_router(session_router)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, error: RequestValidationError):
+    if request.url.path == "/api/session/reconnect":
+        # FastAPI's default validation response includes the rejected input.
+        return JSONResponse(status_code=422, content={"detail": "Invalid reconnect request"})
+    return await request_validation_exception_handler(request, error)
+
+
+@app.exception_handler(PyMongoError)
+async def database_error(request: Request, error: PyMongoError):
+    return JSONResponse(status_code=503, content={"detail": "Database unavailable"})
 
 
 @app.get("/api/health")
