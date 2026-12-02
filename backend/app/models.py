@@ -2,12 +2,14 @@ from datetime import datetime
 from typing import Annotated, Literal
 
 from bson import ObjectId
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, StringConstraints
 
 from .config import ExperimentConfig, ParticipantType, Player
 
 Round = Literal[1, 2]
 TokenHash = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+SessionId = Annotated[str, Field(pattern=r"^[a-f0-9]{24}$")]
+ChatText = Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=1000)]
 
 Phase = Literal[
     "waiting",
@@ -53,7 +55,7 @@ class MessageDocument(MongoDocument):
     session_id: ObjectId
     round: Round
     sender: Player
-    text: str = Field(min_length=1)
+    text: ChatText
     created_at: AwareDatetime
 
 
@@ -91,9 +93,28 @@ class PublicSession(SessionState):
     players: tuple[Player, Player, Player] = ("A", "B", "C")
 
 
+class PublicMessage(BaseModel):
+    message_id: str
+    round: Round
+    sender: Player
+    text: str
+    created_at: AwareDatetime
+
+
+class PublicResult(BaseModel):
+    round_totals: list[RoundTotals]
+    combined_totals: VoteTotals
+    decision_maker: Player
+
+
+class SessionSnapshot(PublicSession):
+    messages: list[PublicMessage]
+    result: PublicResult | None = None
+
+
 class ParticipantSession(BaseModel):
     player: Player
-    session: PublicSession
+    session: SessionSnapshot
 
 
 class JoinResponse(ParticipantSession):
@@ -102,3 +123,24 @@ class JoinResponse(ParticipantSession):
 
 class ReconnectRequest(BaseModel):
     token: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+
+
+class NewExperimentRequest(ReconnectRequest):
+    session_id: SessionId
+
+
+class RoundAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: SessionId
+    round: int = Field(strict=True, ge=1, le=2)
+
+
+class ChatAction(RoundAction):
+    type: Literal["chat"]
+    text: ChatText
+
+
+class VoteAction(RoundAction):
+    type: Literal["vote"]
+    candidate: Player

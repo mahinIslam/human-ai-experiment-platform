@@ -1,9 +1,10 @@
 from typing import Annotated
 
+from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
-from .models import JoinResponse, ParticipantSession, PublicSession, ReconnectRequest
-from .sessions import InvalidParticipantToken, SessionFull, SessionService
+from .models import JoinResponse, NewExperimentRequest, ParticipantSession, PublicSession, ReconnectRequest
+from .sessions import ActionRejected, InvalidParticipantToken, SessionFull, SessionService
 
 router = APIRouter(prefix="/api/session", tags=["session"])
 
@@ -35,3 +36,13 @@ async def reconnect(body: ReconnectRequest, sessions: Sessions) -> ParticipantSe
         return await sessions.reconnect(body.token)
     except InvalidParticipantToken:
         raise HTTPException(401, "Invalid participant token") from None
+
+
+@router.post("/new")
+async def new_experiment(body: NewExperimentRequest, sessions: Sessions) -> PublicSession:
+    try:
+        return await sessions.start_new(ObjectId(body.session_id), body.token)
+    except InvalidParticipantToken:
+        raise HTTPException(401, "Invalid participant token") from None
+    except ActionRejected as error:
+        raise HTTPException(409, str(error)) from None

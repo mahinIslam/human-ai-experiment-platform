@@ -41,9 +41,9 @@ app.include_router(websocket_router)
 
 @app.exception_handler(RequestValidationError)
 async def validation_error(request: Request, error: RequestValidationError):
-    if request.url.path == "/api/session/reconnect":
+    if request.url.path in {"/api/session/reconnect", "/api/session/new"}:
         # FastAPI's default validation response includes the rejected input.
-        return JSONResponse(status_code=422, content={"detail": "Invalid reconnect request"})
+        return JSONResponse(status_code=422, content={"detail": "Invalid participant request"})
     return await request_validation_exception_handler(request, error)
 
 

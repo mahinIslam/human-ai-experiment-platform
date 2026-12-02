@@ -3,9 +3,10 @@ from datetime import datetime
 from bson import ObjectId
 from pymongo import ReturnDocument
 from pymongo.asynchronous.database import AsyncDatabase
-from pymongo.errors import CollectionInvalid
+from pymongo.errors import CollectionInvalid, DuplicateKeyError
 
-from .models import ParticipantDocument, Phase, SessionDocument
+from .config import Player
+from .models import MessageDocument, ParticipantDocument, Phase, ResultDocument, Round, SessionDocument, VoteDocument
 
 
 class ExperimentRepository:
@@ -36,6 +37,43 @@ class ExperimentRepository:
     async def active_session(self) -> SessionDocument | None:
         document = await self.sessions.find_one({"is_active": True})
         return SessionDocument.model_validate(document) if document else None
+
+    async def session_by_id(self, session_id: ObjectId) -> SessionDocument | None:
+        document = await self.sessions.find_one({"_id": session_id})
+        return SessionDocument.model_validate(document) if document else None
+
+    async def successor(self, session_id: ObjectId) -> SessionDocument | None:
+        document = await self.sessions.find_one({"previous_session_id": session_id})
+        return SessionDocument.model_validate(document) if document else None
+
+    async def pending_successor(self) -> SessionDocument | None:
+        document = await self.sessions.find_one(
+            {"is_active": False, "previous_session_id": {"$exists": True}, "phase": "waiting"}
+        )
+        return SessionDocument.model_validate(document) if document else None
+
+    async def prepare_successor(self, session: SessionDocument) -> SessionDocument:
+        document = await self.sessions.find_one_and_update(
+            {"previous_session_id": session.previous_session_id},
+            {"$setOnInsert": session.model_dump(by_alias=True)},
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        )
+        return SessionDocument.model_validate(document)
+
+    async def archive_session(self, session_id: ObjectId) -> None:
+        await self.sessions.update_one(
+            {"_id": session_id, "phase": "results", "is_active": True},
+            {"$set": {"is_active": False}},
+        )
+
+    async def activate_successor(self, session: SessionDocument) -> SessionDocument:
+        document = await self.sessions.find_one_and_update(
+            {"_id": session.id, "phase": "waiting"},
+            {"$set": {"is_active": True}},
+            return_document=ReturnDocument.AFTER,
+        )
+        return SessionDocument.model_validate(document)
 
     async def get_or_create_session(self, session: SessionDocument) -> SessionDocument:
         fields = session.model_dump(by_alias=True)
@@ -105,3 +143,56 @@ class ExperimentRepository:
             {"session_id": session_id, "token_hash": token_hash, "participant_type": "human"}
         )
         return ParticipantDocument.model_validate(document) if document else None
+
+    async def is_claimed(self, session_id: ObjectId, player: Player) -> bool:
+        document = await self.participants.find_one(
+            {"session_id": session_id, "player": player, "claimed_at": {"$ne": None}},
+            projection={"_id": 1},
+        )
+        return document is not None
+
+    async def add_message(self, message: MessageDocument) -> None:
+        await self.messages.insert_one(message.model_dump(by_alias=True))
+
+    async def chat_history(self, session_id: ObjectId) -> list[MessageDocument]:
+        documents = await self.messages.find({"session_id": session_id}).sort(
+            [("round", 1), ("created_at", 1), ("_id", 1)]
+        ).to_list()
+        return [MessageDocument.model_validate(document) for document in documents]
+
+    async def insert_vote(self, vote: VoteDocument) -> bool:
+        try:
+            await self.votes.insert_one(vote.model_dump(by_alias=True))
+        except DuplicateKeyError:
+            return False
+        return True
+
+    async def record_abstentions(self, session_id: ObjectId, round_number: Round, now: datetime) -> None:
+        for player in ("A", "B", "C"):
+            vote = VoteDocument(
+                session_id=session_id, round=round_number, voter=player, candidate=None, recorded_at=now
+            )
+            await self.votes.update_one(
+                {"session_id": session_id, "round": round_number, "voter": player},
+                {"$setOnInsert": vote.model_dump(by_alias=True)},
+                upsert=True,
+            )
+
+    async def round_has_all_votes(self, session_id: ObjectId, round_number: Round) -> bool:
+        count = await self.votes.count_documents(
+            {"session_id": session_id, "round": round_number, "candidate": {"$ne": None}}
+        )
+        return count == 3
+
+    async def submitted_votes(self, session_id: ObjectId) -> list[VoteDocument]:
+        documents = await self.votes.find({"session_id": session_id, "candidate": {"$ne": None}}).to_list()
+        return [VoteDocument.model_validate(document) for document in documents]
+
+    async def final_result(self, session_id: ObjectId) -> ResultDocument | None:
+        document = await self.results.find_one({"_id": session_id})
+        return ResultDocument.model_validate(document) if document else None
+
+    async def save_result(self, result: ResultDocument) -> None:
+        await self.results.update_one(
+            {"_id": result.id}, {"$setOnInsert": result.model_dump(by_alias=True)}, upsert=True
+        )
