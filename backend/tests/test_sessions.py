@@ -1,23 +1,31 @@
 import asyncio
+import json
 import os
+import socket
 import unittest
 from datetime import datetime, timezone
 from hashlib import sha256
 from uuid import uuid4
 
+import uvicorn
 from bson import ObjectId
+from fastapi import FastAPI
 from pymongo.errors import DuplicateKeyError
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
 
 from app.config import ExperimentConfig
 from app.database import create_client
 from app.models import ResultDocument, VoteDocument
 from app.repositories import ExperimentRepository
 from app.sessions import InvalidParticipantToken, SessionFull, SessionService
+from app.websocket_routes import router as websocket_router
 
 
-def configuration(ai_slots=""):
+def configuration(ai_slots="", **durations):
     return ExperimentConfig(
-        slot_types={player: "ai" if player in ai_slots else "human" for player in "ABC"}
+        slot_types={player: "ai" if player in ai_slots else "human" for player in "ABC"},
+        **durations,
     )
 
 
@@ -30,6 +38,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.client.drop_database, self.database.name)
         self.repository = ExperimentRepository(self.database)
         self.service = SessionService(self.repository)
+        self.addAsyncCleanup(self.service.close)
 
     async def test_creation_and_restart_preserve_session_and_slots(self):
         await self.service.initialize(configuration("AC"))
@@ -37,12 +46,15 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         joined = await self.service.join()
         slots = await self.repository.participants.find().sort("player").to_list()
 
+        await self.service.close()
         restarted = SessionService(self.repository)
+        self.addAsyncCleanup(restarted.close)
         await restarted.initialize(configuration())
 
         self.assertEqual(first.revision, 0)
         self.assertEqual(first.phase, "waiting")
         self.assertIsNone(first.phase_deadline_at)
+        self.assertEqual(joined.session.phase, "round_1_discussion")
         self.assertEqual((await restarted.snapshot()), joined.session)
         self.assertEqual((await restarted.reconnect(joined.token)).player, "B")
         self.assertEqual(await self.repository.sessions.count_documents({}), 1)
@@ -72,10 +84,12 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         for revision, player in enumerate(human_slots, start=1):
             joined = await self.service.join()
             self.assertEqual(joined.player, player)
-            self.assertEqual(joined.session.revision, revision)
+            final_slot = revision == len(human_slots)
+            self.assertEqual(joined.session.revision, revision + int(final_slot))
+            self.assertEqual(joined.session.phase, "round_1_discussion" if final_slot else "waiting")
         with self.assertRaises(SessionFull):
             await self.service.join()
-        self.assertEqual((await self.service.snapshot()).revision, len(human_slots))
+        self.assertEqual((await self.service.snapshot()).revision, len(human_slots) + 1)
 
     async def test_concurrent_joins_cannot_claim_same_slot(self):
         await self.service.initialize(configuration("C"))
@@ -85,7 +99,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(isinstance(item, SessionFull) for item in outcomes), 6)
         joined = [item for item in outcomes if not isinstance(item, Exception)]
         self.assertEqual({item.player for item in joined}, {"A", "B"})
-        self.assertEqual({item.session.revision for item in joined}, {1, 2})
+        self.assertEqual({item.session.revision for item in joined}, {1, 3})
         self.assertEqual(len({item.token for item in joined}), 2)
 
     async def test_reconnection_is_read_only_and_responses_are_anonymous(self):
@@ -154,3 +168,134 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         await self.repository.results.insert_one(result.model_dump(by_alias=True))
         with self.assertRaises(DuplicateKeyError):
             await self.repository.results.insert_one(result.model_dump(by_alias=True))
+
+    async def wait_for_phase(self, phase):
+        async def poll():
+            while True:
+                session = await self.repository.active_session()
+                if session.phase == phase:
+                    return session
+                await asyncio.sleep(0.02)
+
+        return await asyncio.wait_for(poll(), timeout=3)
+
+    async def test_server_deadlines_advance_entire_sequence_without_clients(self):
+        await self.service.initialize(configuration("BC", discussion_seconds=1, voting_seconds=1))
+        before_join = datetime.now(timezone.utc)
+        joined = await self.service.join()
+        self.assertEqual(joined.session.phase, "round_1_discussion")
+        self.assertAlmostEqual(
+            (joined.session.phase_deadline_at - before_join).total_seconds(), 1, delta=0.25
+        )
+
+        previous = joined.session
+        for phase in ("round_1_voting", "round_2_discussion", "round_2_voting", "results"):
+            session = await self.wait_for_phase(phase)
+            self.assertEqual(session.revision, previous.revision + 1)
+            if phase != "results":
+                self.assertAlmostEqual(
+                    (session.phase_deadline_at - previous.phase_deadline_at).total_seconds(), 1, delta=0.25
+                )
+            previous = session
+
+        self.assertIsNone(session.phase_deadline_at)
+        self.assertIsNotNone(session.completed_at)
+        self.assertEqual((await self.service.reconnect(joined.token)).session.phase, "results")
+        self.assertEqual(await self.repository.votes.count_documents({}), 0)
+        self.assertEqual(await self.repository.results.count_documents({}), 0)
+
+    async def test_concurrent_transition_rejects_stale_and_early_requests(self):
+        await self.service.initialize(configuration("BC", discussion_seconds=1, voting_seconds=1))
+        await self.service.join()
+        discussing = await self.repository.active_session()
+        self.assertFalse(await self.service.advance_phase(discussing, voting_complete=True))
+        voting = await self.wait_for_phase("round_1_voting")
+        self.assertFalse(await self.service.advance_phase(voting))
+        outcomes = await asyncio.gather(
+            *(self.service.advance_phase(voting, voting_complete=True) for _ in range(8))
+        )
+        self.assertEqual(sum(outcomes), 1)
+        updated = await self.repository.active_session()
+        self.assertEqual(updated.phase, "round_2_discussion")
+        self.assertEqual(updated.revision, voting.revision + 1)
+        self.assertFalse(await self.service.advance_phase(voting, voting_complete=True))
+        round_two = await self.wait_for_phase("round_2_voting")
+        self.assertEqual(round_two.revision, updated.revision + 1)
+
+    async def websocket_url(self):
+        app = FastAPI()
+        app.state.sessions = self.service
+        app.include_router(websocket_router)
+        sock = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(sock.close)
+        url = f"ws://127.0.0.1:{sock.getsockname()[1]}/ws"
+        server = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="error"))
+        task = asyncio.create_task(server.serve(sockets=[sock]))
+
+        async def stop():
+            server.should_exit = True
+            await asyncio.wait_for(task, timeout=5)
+
+        self.addAsyncCleanup(stop)
+
+        async def started():
+            while not server.started:
+                if task.done():
+                    task.result()
+                    self.fail("WebSocket test server exited before startup")
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(started(), timeout=3)
+        return url
+
+    async def read_ws_snapshot(self, ws, player, phase):
+        event = json.loads(await asyncio.wait_for(ws.recv(), timeout=3))
+        self.assertEqual(set(event), {"type", "player", "session"})
+        self.assertEqual(event["type"], "session_snapshot")
+        self.assertEqual(event["player"], player)
+        state = event["session"]
+        self.assertEqual(set(state), {"session_id", "phase", "phase_deadline_at", "revision", "players"})
+        self.assertEqual(state["players"], ["A", "B", "C"])
+        self.assertEqual(state["phase"], phase)
+        return state
+
+    async def test_websocket_rejects_bad_authentication_without_sending_state(self):
+        await self.service.initialize(configuration())
+        url = await self.websocket_url()
+        for message in (b"{}", "{invalid", json.dumps({"type": "authenticate", "token": "x" * 43})):
+            async with connect(url) as ws:
+                await ws.send(message)
+                with self.assertRaises(ConnectionClosed) as error:
+                    await asyncio.wait_for(ws.recv(), timeout=2)
+                self.assertEqual(error.exception.rcvd.code, 1008)
+
+    async def test_websocket_replacement_reconnect_and_synchronized_snapshots(self):
+        await self.service.initialize(configuration("C", discussion_seconds=1, voting_seconds=1))
+        url = await self.websocket_url()
+        first = await self.service.join()
+        auth = json.dumps({"type": "authenticate", "token": first.token})
+        async with connect(url) as stale, connect(url) as current:
+            await stale.send(auth)
+            waiting = await self.read_ws_snapshot(stale, "A", "waiting")
+            await current.send(auth)
+            self.assertEqual(await self.read_ws_snapshot(current, "A", "waiting"), waiting)
+            with self.assertRaises(ConnectionClosed) as error:
+                await asyncio.wait_for(stale.recv(), timeout=2)
+            self.assertEqual(error.exception.rcvd.code, 4001)
+
+            second = await self.service.join()
+            started = await self.read_ws_snapshot(current, "A", "round_1_discussion")
+            self.assertGreater(started["revision"], waiting["revision"])
+            async with connect(url) as other:
+                await other.send(json.dumps({"type": "authenticate", "token": second.token}))
+                self.assertEqual(await self.read_ws_snapshot(other, "B", "round_1_discussion"), started)
+                voting = await self.read_ws_snapshot(current, "A", "round_1_voting")
+                self.assertEqual(await self.read_ws_snapshot(other, "B", "round_1_voting"), voting)
+                self.assertEqual(voting["revision"], started["revision"] + 1)
+
+        await self.wait_for_phase("round_2_discussion")
+        async with connect(url) as reconnected:
+            await reconnected.send(auth)
+            latest = await self.read_ws_snapshot(reconnected, "A", "round_2_discussion")
+            self.assertGreater(latest["revision"], voting["revision"])
+        self.assertEqual(await self.repository.participants.count_documents({"claimed_at": {"$ne": None}}), 3)

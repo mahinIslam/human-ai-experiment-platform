@@ -13,6 +13,7 @@ from .database import create_client
 from .repositories import ExperimentRepository
 from .session_routes import router as session_router
 from .sessions import SessionService
+from .websocket_routes import router as websocket_router
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.yml"
 
@@ -24,14 +25,18 @@ async def lifespan(app: FastAPI):
     try:
         app.state.database = client.get_default_database()
         app.state.sessions = SessionService(ExperimentRepository(app.state.database))
-        await app.state.sessions.initialize(app.state.config)
-        yield
+        try:
+            await app.state.sessions.initialize(app.state.config)
+            yield
+        finally:
+            await app.state.sessions.close()
     finally:
         await client.close()
 
 
 app = FastAPI(title="Human–AI Experiment Platform", lifespan=lifespan)
 app.include_router(session_router)
+app.include_router(websocket_router)
 
 
 @app.exception_handler(RequestValidationError)

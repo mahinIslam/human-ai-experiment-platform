@@ -5,7 +5,7 @@ from pymongo import ReturnDocument
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import CollectionInvalid
 
-from .models import ParticipantDocument, SessionDocument
+from .models import ParticipantDocument, Phase, SessionDocument
 
 
 class ExperimentRepository:
@@ -70,6 +70,28 @@ class ExperimentRepository:
             return_document=ReturnDocument.AFTER,
         )
         return SessionDocument.model_validate(document)
+
+    async def transition_phase(
+        self, expected: SessionDocument, next_phase: Phase, deadline: datetime | None, now: datetime
+    ) -> SessionDocument | None:
+        document = await self.sessions.find_one_and_update(
+            {
+                "_id": expected.id,
+                "is_active": True,
+                "phase": expected.phase,
+                "phase_deadline_at": expected.phase_deadline_at,
+            },
+            {
+                "$set": {
+                    "phase": next_phase,
+                    "phase_deadline_at": deadline,
+                    "completed_at": now if next_phase == "results" else None,
+                },
+                "$inc": {"revision": 1},
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        return SessionDocument.model_validate(document) if document else None
 
     async def claim_slot(self, slot_id: ObjectId, token_hash: str, now: datetime) -> bool:
         result = await self.participants.update_one(
