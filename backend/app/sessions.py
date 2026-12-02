@@ -8,8 +8,10 @@ from bson import ObjectId
 from pydantic import ValidationError
 from pymongo.errors import PyMongoError
 
+from .ai import AICoordinator
 from .config import ExperimentConfig, Player
 from .connections import ConnectionManager, ParticipantConnection
+from .errors import ActionRejected
 from .models import (
     JoinResponse,
     MessageDocument,
@@ -54,12 +56,6 @@ class InvalidParticipantToken(Exception):
     pass
 
 
-class ActionRejected(Exception):
-    def __init__(self, code: str, detail: str):
-        super().__init__(detail)
-        self.code = code
-
-
 def _token_hash(token: str) -> str:
     return sha256(token.encode("utf-8")).hexdigest()
 
@@ -79,6 +75,7 @@ class SessionService:
         self._lock = asyncio.Lock()
         self._connections = ConnectionManager()
         self._timer: asyncio.Task[None] | None = None
+        self._ai = AICoordinator(self)
 
     async def initialize(self, config: ExperimentConfig) -> None:
         async with self._lock:
@@ -132,10 +129,11 @@ class SessionService:
     async def close(self) -> None:
         async with self._lock:
             timer, self._timer = self._timer, None
+            pending = self._ai.cancel_pending()
             if timer is not None:
                 timer.cancel()
-        if timer is not None:
-            await asyncio.gather(timer, return_exceptions=True)
+                pending.append(timer)
+        await asyncio.gather(*pending, return_exceptions=True)
 
     async def snapshot(self) -> PublicSession:
         async with self._lock:
@@ -263,6 +261,7 @@ class SessionService:
                 # Stage the successor before archiving so a restart can finish an interrupted reset.
                 await self.repository.archive_session(completed.id)
                 successor = await self.repository.activate_successor(successor)
+                self._schedule(successor)
             else:
                 successor = await self.repository.successor(completed.id)
                 if successor is None:
@@ -311,6 +310,7 @@ class SessionService:
         return session
 
     def _schedule(self, session: SessionDocument) -> None:
+        self._ai.schedule(session, PHASE_ROUND.get(session.phase))
         if self._timer is not None and self._timer is not asyncio.current_task():
             self._timer.cancel()
         self._timer = None

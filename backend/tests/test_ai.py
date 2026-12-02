@@ -1,0 +1,167 @@
+import asyncio
+import os
+import random
+import unittest
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
+from bson import ObjectId
+
+from app.ai import choose_vote, discussion_message
+from app.config import ExperimentConfig
+from app.database import create_client
+from app.models import MessageDocument
+from app.repositories import ExperimentRepository
+from app.sessions import SessionService
+
+
+class AIPolicyTests(unittest.TestCase):
+    def test_round_openers_and_nomination_response(self):
+        rng = random.Random(2)
+        first = discussion_message("A", 1, [], rng)
+        self.assertIn(first, (
+            "I'd pick someone who will hear everyone out before making a call.",
+            "I'd like the Decision Maker to explain their reasoning. What matters most to everyone else?",
+            "Who would be good at keeping us on track if we disagree?",
+        ))
+        self.assertNotEqual(first, discussion_message("A", 2, [], rng))
+        endorsement = self.message("B", 2, "I would vote for Player C.")
+        reply = discussion_message("A", 2, [endorsement], rng)
+        self.assertIn("Player B", reply)
+        self.assertIn("Player C", reply)
+        follow_up = discussion_message("A", 2, [endorsement, self.message("A", 2, reply)], rng)
+        self.assertNotEqual(reply, follow_up)
+
+    def test_round_two_carries_forward_relevant_context(self):
+        message = self.message("C", 1, "The Decision Maker should listen to the whole group.")
+        reply = discussion_message("A", 2, [message], random.Random(4))
+        self.assertIn("hearing everyone out", reply)
+
+    def test_vote_weights_recent_context_and_falls_back_to_all_valid_choices(self):
+        old = self.message("B", 1, "I vote for Player A.")
+        repeated = [old] * 5
+        current = self.message("A", 2, "I'd support Player B.")
+        self.assertEqual(choose_vote("C", 2, [*repeated, current], random.Random(0)), "B")
+        self.assertEqual(choose_vote("C", 1, [old], random.Random(0)), "A")
+        fallback = {choose_vote("C", 1, [], random.Random(seed)) for seed in range(20)}
+        self.assertEqual(fallback, {"A", "B", "C"})
+
+    @staticmethod
+    def message(player, round_number, text):
+        return MessageDocument(
+            session_id=ObjectId(), sender=player, round=round_number,
+            text=text, created_at=datetime.now(timezone.utc),
+        )
+
+
+class AIIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        uri = os.getenv("MONGODB_URI", "mongodb://127.0.0.1:27017/experiment")
+        client = create_client(uri)
+        self.addAsyncCleanup(client.close)
+        database = client[f"experiment_ai_test_{uuid4().hex}"]
+        self.addAsyncCleanup(client.drop_database, database.name)
+        self.repository = ExperimentRepository(database)
+        self.service = SessionService(self.repository)
+        self.addAsyncCleanup(self.service.close)
+
+    async def configure(self, ai_slots, duration=1):
+        await self.service.initialize(ExperimentConfig(
+            discussion_seconds=duration,
+            voting_seconds=duration,
+            slot_types={player: "ai" if player in ai_slots else "human" for player in "ABC"},
+        ))
+
+    async def wait_for_phase(self, phase):
+        async def poll():
+            while True:
+                session = await self.service.snapshot()
+                if session.phase == phase:
+                    return session
+                await asyncio.sleep(0.02)
+
+        return await asyncio.wait_for(poll(), timeout=4)
+
+    async def test_complete_three_human_flow(self):
+        await self.complete_experiment("")
+
+    async def test_complete_two_human_one_ai_flow(self):
+        await self.complete_experiment("C")
+
+    async def test_complete_one_human_two_ai_flow(self):
+        await self.complete_experiment("BC")
+
+    async def complete_experiment(self, ai_slots):
+        await self.configure(ai_slots)
+        state = await self.service.snapshot()
+        self.assertEqual(state.phase, "waiting")
+        self.assertFalse(self.service._ai._tasks)
+        humans = [await self.service.join() for _ in range(3 - len(ai_slots))]
+        self.assertFalse(await self.repository.chat_history(ObjectId(state.session_id)))
+
+        for round_number in (1, 2):
+            round_state = await self.wait_for_phase(f"round_{round_number}_voting")
+            for human in humans:
+                await self.service.submit_vote(state.session_id, human.player, round_number, "B")
+            self.assertIsNotNone(round_state.phase_deadline_at)
+
+        await self.wait_for_phase("results")
+        restored = await self.service.reconnect(humans[0].token)
+        session_id = ObjectId(state.session_id)
+        votes = await self.repository.submitted_votes(session_id)
+        self.assertEqual({(vote.round, vote.voter) for vote in votes}, {
+            (round_number, player) for round_number in (1, 2) for player in "ABC"
+        })
+        self.assertTrue(all(vote.candidate in ("A", "B", "C") for vote in votes))
+        self.assertEqual(sum(restored.session.result.combined_totals.model_dump().values()), 6)
+        self.assertEqual({message.sender for message in restored.session.messages}, set(ai_slots))
+        for round_number in (1, 2):
+            messages = [message for message in restored.session.messages if message.round == round_number]
+            self.assertEqual(len(messages), 2 * len(ai_slots))
+            for message in messages:
+                self.assertEqual(set(message.model_dump()), {"message_id", "round", "sender", "text", "created_at"})
+            if len(ai_slots) == 2:
+                self.assertTrue(any(
+                    f"Player {peer}" in message.text
+                    for message in messages for peer in ai_slots if peer != message.sender
+                ))
+        serialized = restored.model_dump_json()
+        for hidden_key in ("participant_type", "slot_types", "token_hash"):
+            self.assertNotIn(hidden_key, serialized)
+        self.assertFalse(self.service._ai._tasks)
+
+    async def test_phase_changes_and_shutdown_cancel_delayed_actions(self):
+        await self.configure("BC", duration=60)
+        joined = await self.service.join()
+        session_id = ObjectId(joined.session.session_id)
+        discussion_tasks = set(self.service._ai._tasks)
+        self.assertEqual(len(discussion_tasks), 2)
+
+        async def expire():
+            await self.repository.sessions.update_one(
+                {"_id": session_id},
+                {"$set": {"phase_deadline_at": datetime.now(timezone.utc) - timedelta(seconds=1)}},
+            )
+            session = await self.repository.active_session()
+            return await self.service.advance_phase(session)
+
+        self.assertTrue(await expire())
+        await asyncio.gather(*discussion_tasks, return_exceptions=True)
+        self.assertTrue(all(task.cancelled() for task in discussion_tasks))
+        self.assertEqual(await self.repository.messages.count_documents({"session_id": session_id}), 0)
+        voting_tasks = set(self.service._ai._tasks)
+        self.assertEqual(len(voting_tasks), 2)
+        self.assertTrue(await expire())
+        await asyncio.gather(*voting_tasks, return_exceptions=True)
+        self.assertTrue(all(task.cancelled() for task in voting_tasks))
+        self.assertEqual(await self.repository.submitted_votes(session_id), [])
+        self.assertTrue(await expire())
+        self.assertTrue(await expire())
+        successor = await self.service.start_new(session_id, joined.token)
+        next_player = await self.service.join()
+        successor_tasks = set(self.service._ai._tasks)
+        self.assertEqual(next_player.session.session_id, successor.session_id)
+        self.assertEqual(len(successor_tasks), 2)
+        await self.service.close()
+        self.assertTrue(all(task.cancelled() for task in successor_tasks))
+        self.assertFalse(await self.repository.chat_history(ObjectId(successor.session_id)))

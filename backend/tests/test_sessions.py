@@ -187,9 +187,10 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         return await asyncio.wait_for(poll(), timeout=3)
 
     async def test_server_deadlines_advance_entire_sequence_without_clients(self):
-        await self.service.initialize(configuration("BC", discussion_seconds=1, voting_seconds=1))
+        await self.service.initialize(configuration(discussion_seconds=1, voting_seconds=1))
         before_join = datetime.now(timezone.utc)
-        joined = await self.service.join()
+        for _ in range(3):
+            joined = await self.service.join()
         self.assertEqual(joined.session.phase, "round_1_discussion")
         self.assertAlmostEqual(
             (joined.session.phase_deadline_at - before_join).total_seconds(), 1, delta=0.25
@@ -214,8 +215,9 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(result.decision_maker, "ABC")
 
     async def test_concurrent_transition_rejects_stale_and_early_requests(self):
-        await self.service.initialize(configuration("BC", discussion_seconds=1, voting_seconds=1))
-        await self.service.join()
+        await self.service.initialize(configuration(discussion_seconds=1, voting_seconds=1))
+        for _ in range(3):
+            await self.service.join()
         discussing = await self.repository.active_session()
         self.assertFalse(await self.service.advance_phase(discussing))
         voting = await self.wait_for_phase("round_1_voting")
@@ -285,7 +287,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(error.exception.rcvd.code, 1008)
 
     async def test_websocket_replacement_reconnect_and_synchronized_snapshots(self):
-        await self.service.initialize(configuration("C", discussion_seconds=1, voting_seconds=1))
+        await self.service.initialize(configuration(discussion_seconds=1, voting_seconds=1))
         url = await self.websocket_url()
         first = await self.service.join()
         auth = json.dumps({"type": "authenticate", "token": first.token})
@@ -299,6 +301,8 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(error.exception.rcvd.code, 4001)
 
             second = await self.service.join()
+            await self.read_ws_snapshot(current, "A", "waiting")
+            await self.service.join()
             started = await self.read_ws_snapshot(current, "A", "round_1_discussion")
             self.assertGreater(started["revision"], waiting["revision"])
             async with connect(url) as other:

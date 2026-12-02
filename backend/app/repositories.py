@@ -160,6 +160,15 @@ class ExperimentRepository:
         ).to_list()
         return [MessageDocument.model_validate(document) for document in documents]
 
+    async def recent_messages(self, session_id: ObjectId, limit: int) -> list[MessageDocument]:
+        documents = await self.messages.find({"session_id": session_id}).sort(
+            [("round", -1), ("created_at", -1), ("_id", -1)]
+        ).limit(limit).to_list()
+        return [MessageDocument.model_validate(document) for document in reversed(documents)]
+
+    async def player_message_count(self, session_id: ObjectId, round_number: Round, player: Player) -> int:
+        return await self.messages.count_documents({"session_id": session_id, "round": round_number, "sender": player})
+
     async def insert_vote(self, vote: VoteDocument) -> bool:
         try:
             await self.votes.insert_one(vote.model_dump(by_alias=True))
