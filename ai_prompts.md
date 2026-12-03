@@ -1964,23 +1964,8 @@ Group the prompts according to the actual development sequence, including:
 
 Include additional prompts and stages if they exist in the actual conversation history.
 
-### 4. ChatGPT conversation history
 
-I also used ChatGPT throughout this project for requirements analysis, architecture planning, mathematical reasoning, UI design, troubleshooting, and preparing instructions for Codex.
-
-
-
-I will provide the ChatGPT conversation prompts separately.
-
-
-
-Do not fabricate ChatGPT prompts or claim access to conversations that you cannot retrieve.
-
-
-
-Leave a clearly identified section for the ChatGPT conversation history if I have not provided it yet.
-
-### 5. Accuracy and transparency
+### 4. Accuracy and transparency
 
 The purpose of this document is to demonstrate how I collaborated with AI assistants throughout the development process.
 
@@ -1996,7 +1981,7 @@ Do not invent prompts, model names, tool usage, test results, or development dur
 
 Do not expose credentials, access tokens, or other sensitive information. Clearly indicate any necessary redactions.
 
-### 6. Scope
+### 5. Scope
 
 Create only `ai_prompts.md`.
 
