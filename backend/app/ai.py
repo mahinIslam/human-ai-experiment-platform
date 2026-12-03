@@ -9,7 +9,7 @@ from pymongo.errors import PyMongoError
 
 from .config import Player
 from .errors import ActionRejected
-from .models import MessageDocument, Round, SessionDocument
+from .models import BallotRound, MessageDocument, Round, SessionDocument
 
 if TYPE_CHECKING:
     from .sessions import SessionService
@@ -22,8 +22,8 @@ NOMINATION = re.compile(
     re.IGNORECASE,
 )
 TRAITS = {
-    "hearing everyone out": r"listen|hear everyone|hear from everyone|everyone gets a say",
-    "explaining the reasoning": r"explain|reasoning|transparent|justify|logic|evidence",
+    "hearing everyone out": r"listen|hear(?:s|ing)? everyone|hear from everyone|everyone gets a say",
+    "explaining the reasoning": r"explain|reasoning|transparent|justify|logic|evidence|communicat",
     "keeping us on track": r"organize|organise|summari[sz]|on track|keep us focused|leadership|lead the group",
     "making a fair call": r"fair|impartial|unbiased|objective",
     "earning the group's trust": r"trust|reliab|dependab|accountab",
@@ -38,7 +38,8 @@ def _trait(text: str) -> str | None:
 
 
 def discussion_message(
-    player: Player, round_number: Round, recent: list[MessageDocument], rng: random.Random
+    player: Player, round_number: Round, recent: list[MessageDocument], rng: random.Random,
+    priority: MessageDocument | None = None,
 ) -> str:
     recent = recent[-RECENT_MESSAGES:]
     own = {message.text for message in recent if message.sender == player and message.round == round_number}
@@ -47,7 +48,10 @@ def discussion_message(
     def pick(*options: str) -> str:
         return rng.choice([option for option in options if option not in own] or list(options))
 
-    for message in reversed([item for item in others if item.round == round_number]):
+    context = [item for item in reversed(others) if item.round == round_number]
+    if priority is not None:
+        context.insert(0, priority)
+    for message in context:
         nomination = NOMINATION.search(message.text)
         trait = _trait(message.text)
         if nomination:
@@ -102,7 +106,8 @@ def discussion_message(
 
 
 def choose_vote(
-    player: Player, round_number: Round, recent: list[MessageDocument], rng: random.Random
+    player: Player, round_number: BallotRound, recent: list[MessageDocument], rng: random.Random,
+    candidates: list[Player] | tuple[Player, ...] = PLAYERS,
 ) -> Player:
     scores = dict.fromkeys(PLAYERS, 0)
     endorsements: set[tuple[Round, Player, Player]] = set()
@@ -110,7 +115,7 @@ def choose_vote(
     for message in recent[-RECENT_MESSAGES:]:
         if message.sender == player:
             continue
-        weight = 2 if message.round == round_number else 1
+        weight = 2 if message.round == min(round_number, 2) else 1
         nomination = NOMINATION.search(message.text)
         if nomination:
             candidate = cast(Player, nomination[1].upper())
@@ -122,8 +127,8 @@ def choose_vote(
         if _trait(message.text) and contribution not in contributions:
             contributions.add(contribution)
             scores[message.sender] += weight
-    highest = max(scores.values())
-    return rng.choice([candidate for candidate in PLAYERS if scores[candidate] == highest])
+    highest = max(scores[candidate] for candidate in candidates)
+    return rng.choice([candidate for candidate in candidates if scores[candidate] == highest])
 
 
 class AICoordinator:
@@ -131,6 +136,13 @@ class AICoordinator:
         self._sessions = sessions
         self._rng = random.Random()
         self._tasks: set[asyncio.Task[None]] = set()
+        self._wake: dict[Player, asyncio.Event] = {}
+        self._latest_human: MessageDocument | None = None
+
+    def respond_to_human(self, message: MessageDocument) -> None:
+        self._latest_human = message
+        for event in self._wake.values():
+            event.set()
 
     def cancel_pending(self) -> list[asyncio.Task[None]]:
         current = asyncio.current_task()
@@ -140,44 +152,81 @@ class AICoordinator:
             task.cancel()
         return pending
 
-    def schedule(self, session: SessionDocument, round_number: Round | None) -> None:
+    def schedule(self, session: SessionDocument, round_number: BallotRound | None) -> None:
         self.cancel_pending()
-        if round_number is None or session.phase_deadline_at is None:
+        self._wake.clear()
+        self._latest_human = None
+        if round_number is None:
             return
-        remaining = (session.phase_deadline_at - datetime.now(timezone.utc)).total_seconds()
-        if remaining <= 0:
+        if session.phase_deadline_at is not None and session.phase_deadline_at <= datetime.now(timezone.utc):
             return
         players = [player for player in PLAYERS if session.config.role_for(player) != "human"]
         self._rng.shuffle(players)
         for position, player in enumerate(players):
-            task = asyncio.create_task(self._participate(session, round_number, player, position, remaining))
+            wake = asyncio.Event()
+            if session.phase.endswith("_discussion"):
+                self._wake[player] = wake
+            task = asyncio.create_task(self._participate(session, round_number, player, position, wake))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
 
     async def _participate(
-        self, session: SessionDocument, round_number: Round, player: Player, position: int, remaining: float
+        self, session: SessionDocument, round_number: BallotRound, player: Player, position: int, wake: asyncio.Event
     ) -> None:
         session_id = str(session.id)
         try:
             if session.phase.endswith("_voting"):
-                await asyncio.sleep(remaining * self._rng.uniform(0.25 + 0.18 * position, 0.40 + 0.18 * position))
-                recent = await self._sessions.repository.recent_messages(session.id, RECENT_MESSAGES)
-                await self._sessions.submit_vote(session_id, player, round_number, choose_vote(
-                    player, round_number, recent, self._rng
-                ))
-                return
+                await asyncio.sleep(self._rng.uniform(0.5, 0.8) + position * 0.35)
+                candidate = None
+                while True:
+                    try:
+                        if candidate is None:
+                            recent = await self._sessions.repository.recent_messages(session.id, RECENT_MESSAGES)
+                            candidate = choose_vote(
+                                player, round_number, recent, self._rng, session.tie_break_candidates or PLAYERS
+                            )
+                        await self._sessions.submit_vote(session_id, player, round_number, candidate)
+                        return
+                    except PyMongoError:
+                        logger.warning("Scheduled participant vote could not be saved. Retrying in one second.")
+                        await asyncio.sleep(1)
 
-            start = asyncio.get_running_loop().time()
-            fractions = (0.13 + 0.22 * position, 0.57 + 0.21 * position)
-            sent = await self._sessions.repository.player_message_count(session.id, round_number, player)
-            for fraction in fractions[sent:]:
-                delay = remaining * (fraction + self._rng.uniform(-0.035, 0.035))
-                await asyncio.sleep(max(0, start + delay - asyncio.get_running_loop().time()))
-                recent = await self._sessions.repository.recent_messages(session.id, RECENT_MESSAGES)
-                text = discussion_message(player, round_number, recent, self._rng)
-                await self._sessions.send_chat(session_id, player, round_number, text)
+            if round_number in (1, 2):
+                await self._discuss(session, round_number, player, position, wake)
         except ActionRejected:
             # A resumed vote may already exist, or the action may have missed its phase.
             return
         except PyMongoError:
             logger.warning("Scheduled participant action could not be saved")
+
+    async def _discuss(
+        self, session: SessionDocument, round_number: Round, player: Player, position: int, wake: asyncio.Event
+    ) -> None:
+        deadline = session.phase_deadline_at
+        if deadline is None:
+            return
+        remaining = (deadline - datetime.now(timezone.utc)).total_seconds()
+        scale = min(1.0, remaining / 11)
+        sent = await self._sessions.repository.player_message_count(session.id, round_number, player)
+        answered = None
+        while sent < 6:
+            if sent >= 2:
+                await wake.wait()
+            if sent == 0:
+                delay = self._rng.uniform(2, 2.8) + position * 2
+            else:
+                delay = self._rng.uniform(2, 3.2) + position * 1.4
+            await asyncio.sleep(delay * scale)
+            if datetime.now(timezone.utc) >= deadline:
+                return
+            wake.clear()
+            recent = await self._sessions.repository.recent_messages(session.id, RECENT_MESSAGES)
+            latest = self._latest_human
+            priority = latest if latest is not None and latest.id != answered else None
+            if sent >= 2 and priority is None:
+                continue
+            text = discussion_message(player, round_number, recent, self._rng, priority)
+            await self._sessions.send_chat(str(session.id), player, round_number, text)
+            sent += 1
+            if priority is not None:
+                answered = priority.id

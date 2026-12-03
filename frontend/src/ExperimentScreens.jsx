@@ -4,7 +4,7 @@ import { Icon, PhaseHeading, PlayerBadge } from './experimentUi.jsx';
 const FORMAT = [
   ['people', '3 players', 'You and two other participants'],
   ['chat', '2 rounds', 'A discussion and a vote in each round'],
-  ['clock', 'About 2–3 minutes', 'After the experiment starts'],
+  ['clock', 'Timed discussions', 'Voting is untimed'],
 ];
 
 export function Welcome({ busy, onJoin, demo }) {
@@ -138,16 +138,22 @@ export function Discussion({ round, seconds, messages, player, disabled, onSend 
   );
 }
 
-export function Voting({ round, seconds, player, players, voted, pending, disabled, onVote }) {
+export function Voting({ round, tieBreak, player, players, voted, pending, disabled, onVote }) {
   const [candidate, setCandidate] = useState('');
   return (
     <section className="surface workspace">
-      <PhaseHeading title="Voting" round={round} seconds={seconds} />
+      <header className="phase-heading">
+        <div>
+          <p className="eyebrow">{tieBreak ? 'Additional ballot' : `Round ${round} of 2`}</p>
+          <h1 tabIndex="-1">{tieBreak ? 'Tie-break voting' : 'Voting'}</h1>
+        </div>
+      </header>
+      {tieBreak && <p className="note">The main ballots did not produce a unique winner. Vote for one of the remaining tied players.</p>}
       {voted ? (
         <div className="vote-confirmation" role="status">
           <div className="screen-icon"><Icon name="check" /></div>
           <h2>Vote recorded</h2>
-          <p>Waiting for this round to finish. You can keep this tab open.</p>
+          <p>Waiting for the other votes. You can keep this tab open.</p>
         </div>
       ) : (
         <form className="vote-form" onSubmit={(event) => {
@@ -171,7 +177,6 @@ export function Voting({ round, seconds, player, players, voted, pending, disabl
           <button className="primary" type="submit" disabled={disabled || pending || !candidate}>
             {pending ? 'Submitting…' : 'Submit Vote'}
           </button>
-          {seconds === 0 && <p className="phase-closed" role="status">Voting has ended. Waiting for the next phase.</p>}
         </form>
       )}
     </section>
@@ -189,10 +194,11 @@ export function Results({ result, players, busy, onStartNew }) {
       </div>
       {result ? (
         <>
-          <div className="winner">
+          {result.decision_maker ? <div className="winner">
             <span>Selected Decision Maker</span>
             <strong>Player {result.decision_maker}</strong>
-          </div>
+          </div> : <p className="note decision-note"><strong>No unique Decision Maker</strong></p>}
+          <p className="note decision-note">{result.rationale}</p>
           <div className="result-grid">
             <section aria-labelledby="combined-heading">
               <h2 id="combined-heading">Combined vote totals</h2>
@@ -219,6 +225,19 @@ export function Results({ result, players, busy, onStartNew }) {
                 </tbody>
               </table>
             </section>
+          </div>
+          <div className="result-grid extra-totals">
+            {[
+              ['Independent peer support', result.peer_support],
+              ['Tie-break votes', result.tie_break_totals],
+            ].map(([label, totals]) => totals && (
+              <section key={label}>
+                <h2>{label}</h2>
+                <ul className="extra-vote-list">
+                  {players.map(player => <li key={player}>Player {player} <strong>{totals[player]}</strong></li>)}
+                </ul>
+              </section>
+            ))}
           </div>
         </>
       ) : <p className="note" role="status">Vote totals are unavailable for this completed experiment.</p>}

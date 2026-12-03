@@ -6,7 +6,7 @@ from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import CollectionInvalid, DuplicateKeyError
 
 from .config import Player
-from .models import MessageDocument, ParticipantDocument, Phase, ResultDocument, Round, SessionDocument, VoteDocument
+from .models import BallotRound, MessageDocument, ParticipantDocument, Phase, ResultDocument, Round, SessionDocument, VoteDocument
 
 
 class ExperimentRepository:
@@ -48,7 +48,7 @@ class ExperimentRepository:
 
     async def pending_successor(self) -> SessionDocument | None:
         document = await self.sessions.find_one(
-            {"is_active": False, "previous_session_id": {"$exists": True}, "phase": "waiting"}
+            {"is_active": False, "previous_session_id": {"$exists": True}, "phase": "waiting", "abandoned_at": None}
         )
         return SessionDocument.model_validate(document) if document else None
 
@@ -66,6 +66,22 @@ class ExperimentRepository:
             {"_id": session_id, "phase": "results", "is_active": True},
             {"$set": {"is_active": False}},
         )
+
+    async def abandon_session(self, session_id: ObjectId, now: datetime) -> None:
+        await self.sessions.update_one(
+            {"_id": session_id, "is_active": True},
+            {"$set": {"is_active": False, "abandoned_at": now}},
+        )
+
+    async def touch_participant_activity(self, session_id: ObjectId, now: datetime) -> None:
+        await self.sessions.update_one(
+            {"_id": session_id, "is_active": True}, {"$max": {"last_human_activity_at": now}}
+        )
+
+    async def has_joined_human(self, session_id: ObjectId) -> bool:
+        return await self.participants.count_documents(
+            {"session_id": session_id, "participant_type": "human", "claimed_at": {"$ne": None}}
+        ) > 0
 
     async def activate_successor(self, session: SessionDocument) -> SessionDocument:
         document = await self.sessions.find_one_and_update(
@@ -110,7 +126,8 @@ class ExperimentRepository:
         return SessionDocument.model_validate(document)
 
     async def transition_phase(
-        self, expected: SessionDocument, next_phase: Phase, deadline: datetime | None, now: datetime
+        self, expected: SessionDocument, next_phase: Phase, deadline: datetime | None, now: datetime,
+        *, tie_break_candidates: list[Player] | None = None,
     ) -> SessionDocument | None:
         document = await self.sessions.find_one_and_update(
             {
@@ -124,6 +141,7 @@ class ExperimentRepository:
                     "phase": next_phase,
                     "phase_deadline_at": deadline,
                     "completed_at": now if next_phase == "results" else None,
+                    "tie_break_candidates": tie_break_candidates or expected.tie_break_candidates,
                 },
                 "$inc": {"revision": 1},
             },
@@ -173,21 +191,15 @@ class ExperimentRepository:
         try:
             await self.votes.insert_one(vote.model_dump(by_alias=True))
         except DuplicateKeyError:
-            return False
+            # A legacy deadline may have created an abstention before a failed phase change.
+            replaced = await self.votes.update_one(
+                {"session_id": vote.session_id, "round": vote.round, "voter": vote.voter, "candidate": None},
+                {"$set": {"candidate": vote.candidate, "recorded_at": vote.recorded_at}},
+            )
+            return replaced.modified_count == 1
         return True
 
-    async def record_abstentions(self, session_id: ObjectId, round_number: Round, now: datetime) -> None:
-        for player in ("A", "B", "C"):
-            vote = VoteDocument(
-                session_id=session_id, round=round_number, voter=player, candidate=None, recorded_at=now
-            )
-            await self.votes.update_one(
-                {"session_id": session_id, "round": round_number, "voter": player},
-                {"$setOnInsert": vote.model_dump(by_alias=True)},
-                upsert=True,
-            )
-
-    async def round_has_all_votes(self, session_id: ObjectId, round_number: Round) -> bool:
+    async def round_has_all_votes(self, session_id: ObjectId, round_number: BallotRound) -> bool:
         count = await self.votes.count_documents(
             {"session_id": session_id, "round": round_number, "candidate": {"$ne": None}}
         )
@@ -197,7 +209,7 @@ class ExperimentRepository:
         documents = await self.votes.find({"session_id": session_id, "candidate": {"$ne": None}}).to_list()
         return [VoteDocument.model_validate(document) for document in documents]
 
-    async def voted_rounds(self, session_id: ObjectId, player: Player) -> list[Round]:
+    async def voted_rounds(self, session_id: ObjectId, player: Player) -> list[BallotRound]:
         documents = await self.votes.find(
             {"session_id": session_id, "voter": player, "candidate": {"$ne": None}},
             projection={"round": 1, "_id": 0},

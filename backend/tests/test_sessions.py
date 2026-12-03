@@ -19,7 +19,7 @@ from app.config import ExperimentConfig
 from app.database import create_client
 from app.models import ResultDocument, VoteDocument
 from app.repositories import ExperimentRepository
-from app.sessions import ActionRejected, InvalidParticipantToken, SessionFull, SessionService
+from app.sessions import ActionRejected, InvalidParticipantToken, RECOVERY_GRACE, SessionFull, SessionService
 from app.scoring import calculate_result
 from app.websocket_routes import router as websocket_router
 
@@ -123,7 +123,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             await self.service.reconnect("x" * 43)
         self.assertEqual(await self.repository.participants.count_documents({}), 3)
         public = (await self.service.snapshot()).model_dump()
-        self.assertEqual(set(public), {"session_id", "demo_mode", "phase", "phase_deadline_at", "revision", "players"})
+        self.assertEqual(set(public), {"session_id", "demo_mode", "phase", "phase_deadline_at", "revision", "players", "tie_break_candidates"})
         self.assertEqual(public["players"], ("A", "B", "C"))
         self.assertEqual(set(joined.model_dump()), {"player", "session", "token"})
         self.assertEqual(set(returning.model_dump()), {"player", "session", "voted_rounds"})
@@ -186,7 +186,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
         return await asyncio.wait_for(poll(), timeout=3)
 
-    async def test_server_deadlines_advance_entire_sequence_without_clients(self):
+    async def test_discussion_deadlines_do_not_expire_voting(self):
         await self.service.initialize(configuration(discussion_seconds=1, voting_seconds=1))
         before_join = datetime.now(timezone.utc)
         for _ in range(3):
@@ -196,23 +196,18 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             (joined.session.phase_deadline_at - before_join).total_seconds(), 1, delta=0.25
         )
 
-        previous = joined.session
-        for phase in ("round_1_voting", "round_2_discussion", "round_2_voting", "results"):
-            session = await self.wait_for_phase(phase)
-            self.assertEqual(session.revision, previous.revision + 1)
-            if phase != "results":
-                self.assertAlmostEqual(
-                    (session.phase_deadline_at - previous.phase_deadline_at).total_seconds(), 1, delta=0.25
-                )
-            previous = session
-
-        self.assertIsNone(session.phase_deadline_at)
-        self.assertIsNotNone(session.completed_at)
-        self.assertEqual((await self.service.reconnect(joined.token)).session.phase, "results")
-        self.assertEqual(await self.repository.votes.count_documents({"candidate": None}), 6)
-        result = await self.repository.final_result(session.id)
-        self.assertEqual(result.combined_totals.model_dump(), dict.fromkeys("ABC", 0))
-        self.assertIn(result.decision_maker, "ABC")
+        voting = await self.wait_for_phase("round_1_voting")
+        self.assertIsNone(voting.phase_deadline_at)
+        self.assertIsNone(self.service._timer)
+        await asyncio.sleep(1.05)
+        self.assertEqual((await self.service.reconnect(joined.token)).session.phase, "round_1_voting")
+        self.assertEqual(await self.repository.votes.count_documents({}), 0)
+        for number in (1, 2):
+            voting = await self.wait_for_phase(f"round_{number}_voting")
+            self.assertIsNone(voting.phase_deadline_at)
+            await self.cast_round(str(voting.id), number, "BBB")
+        self.assertEqual((await self.service.snapshot()).phase, "results")
+        self.assertEqual(await self.repository.votes.count_documents({"candidate": None}), 0)
 
     async def test_concurrent_transition_rejects_stale_and_early_requests(self):
         await self.service.initialize(configuration(discussion_seconds=1, voting_seconds=1))
@@ -272,7 +267,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event["player"], player)
         state = event["session"]
         self.assertEqual(
-            set(state), {"session_id", "demo_mode", "phase", "phase_deadline_at", "revision", "players", "messages", "result"}
+            set(state), {"session_id", "demo_mode", "phase", "phase_deadline_at", "revision", "players", "tie_break_candidates", "messages", "result"}
         )
         self.assertEqual(state["players"], ["A", "B", "C"])
         self.assertEqual(state["phase"], phase)
@@ -327,6 +322,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.read_ws_snapshot(other, "B", "round_1_voting"), voting)
                 self.assertEqual(voting["revision"], started["revision"] + 1)
 
+        await self.cast_round(first.session.session_id, 1, "BBB")
         await self.wait_for_phase("round_2_discussion")
         async with connect(url) as reconnected:
             await reconnected.send(auth)
@@ -341,6 +337,10 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             {"$set": {"phase_deadline_at": datetime.now(timezone.utc) - timedelta(seconds=1)}},
         )
         return await self.repository.active_session()
+
+    async def cast_round(self, session_id, number, candidates):
+        for player, candidate in zip("ABC", candidates, strict=True):
+            await self.service.submit_vote(session_id, player, number, candidate)
 
     async def test_chat_validation_broadcast_and_history(self):
         await self.service.initialize(configuration("C"))
@@ -408,12 +408,12 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.service.reconnect(second.token)).voted_rounds, [])
             await voter.send(json.dumps({**command, "candidate": "C"}))
             self.assertEqual(json.loads(await asyncio.wait_for(voter.recv(), timeout=2))["code"], "duplicate_vote")
-            await self.expire_now()
+            self.assertIsNone((await self.service.snapshot()).phase_deadline_at)
             await observer.send(json.dumps(command))
-            self.assertEqual(json.loads(await asyncio.wait_for(observer.recv(), timeout=2))["code"], "deadline_passed")
-        self.assertEqual((await self.repository.votes.find_one({}))["candidate"], "A")
+            self.assertEqual(json.loads(await asyncio.wait_for(observer.recv(), timeout=2))["type"], "vote_accepted")
+        self.assertEqual((await self.repository.votes.find_one({"voter": "A"}))["candidate"], "A")
 
-    async def test_abstentions_tie_persistence_and_concurrent_restart(self):
+    async def test_second_round_preference_persistence_and_concurrent_restart(self):
         await self.service.initialize(configuration("C"))
         first = await self.service.join()
         second = await self.service.join()
@@ -422,29 +422,25 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             await self.service.start_new(ObjectId(session_id), first.token)
         await self.service.send_chat(session_id, "A", 1, "Keep this in the archive")
         await self.service.advance_phase(await self.expire_now())
-        await self.service.submit_vote(session_id, "A", 1, "A")
-        await self.service.advance_phase(await self.expire_now())
-        self.assertEqual(await self.repository.votes.count_documents({"round": 1, "candidate": None}), 2)
+        await self.cast_round(session_id, 1, "AAB")
         self.assertIsNone((await self.service.reconnect(first.token)).session.result)
         await self.service.advance_phase(await self.expire_now())
-        await self.service.submit_vote(session_id, "B", 2, "B")
-        expired = await self.expire_now()
-        with patch("app.scoring.secrets.choice", return_value="B") as choose:
-            self.assertTrue(await self.service.advance_phase(expired))
-            self.assertFalse(await self.service.advance_phase(expired))
-            choose.assert_called_once_with(["A", "B"])
+        await self.cast_round(session_id, 2, "BBA")
         stored = await self.repository.final_result(ObjectId(session_id))
-        self.assertEqual(stored.combined_totals.model_dump(), {"A": 1, "B": 1, "C": 0})
+        self.assertEqual(stored.method, "second_round")
+        self.assertEqual(stored.combined_totals.model_dump(), {"A": 3, "B": 3, "C": 0})
 
         with patch("app.sessions.calculate_result", side_effect=AssertionError("Winner was recalculated")):
             self.assertEqual((await self.service.reconnect(first.token)).session.result.decision_maker, "B")
             connection = await self.service.connect(first.token)
             final = connection.updates.get_nowait()
 
-        self.assertEqual(set(final.result.model_dump()), {"round_totals", "combined_totals", "decision_maker"})
+        self.assertEqual(set(final.result.model_dump()), {
+            "round_totals", "combined_totals", "decision_maker", "method", "rationale", "peer_support", "tie_break_totals",
+        })
         self.assertEqual(
             [row.counts.model_dump() for row in final.result.round_totals],
-            [{"A": 1, "B": 0, "C": 0}, {"A": 0, "B": 1, "C": 0}],
+            [{"A": 2, "B": 1, "C": 0}, {"A": 1, "B": 2, "C": 0}],
         )
         successors = await asyncio.gather(
             self.service.start_new(ObjectId(session_id), first.token),
@@ -472,22 +468,108 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             VoteDocument(session_id=session_id, round=2, voter="B", candidate="B", recorded_at=now),
             VoteDocument(session_id=session_id, round=2, voter="C", candidate="A", recorded_at=now),
         ]
-        with patch("app.scoring.secrets.choice") as choose:
-            result = calculate_result(session_id, votes, now)
-            choose.assert_not_called()
+        result = calculate_result(session_id, votes, now)
+        self.assertEqual(result.method, "combined")
         self.assertEqual(result.decision_maker, "B")
         self.assertEqual(result.combined_totals.model_dump(), {"A": 1, "B": 2, "C": 0})
+
+    def test_scoring_peer_support_and_unresolved_tie_are_deterministic(self):
+        sid = ObjectId()
+        now = datetime.now(timezone.utc)
+
+        def score(*rounds):
+            ballots = [
+                VoteDocument(session_id=sid, round=number, voter=player, candidate=candidate, recorded_at=now)
+                for number, choices in enumerate(rounds, start=1)
+                for player, candidate in zip("ABC", choices, strict=True)
+            ]
+            result = calculate_result(sid, ballots, now)
+            self.assertEqual(result, calculate_result(sid, list(reversed(ballots)), now))
+            return result
+
+        peer = score("ACB", "BAC")
+        self.assertEqual((peer.method, peer.decision_maker), ("peer_support", "B"))
+        self.assertEqual(peer.peer_support.model_dump(), {"A": 1, "B": 2, "C": 1})
+        unresolved = score("ABC", "BCA", "ABC")
+        self.assertEqual((unresolved.method, unresolved.decision_maker), ("unresolved", None))
+        self.assertEqual(unresolved.tie_break_totals.model_dump(), {"A": 1, "B": 1, "C": 1})
+
+    async def test_tie_break_is_untimed_restricted_and_restorable(self):
+        await self.service.initialize(configuration())
+        joined = [await self.service.join() for _ in range(3)]
+        sid = joined[0].session.session_id
+        await self.service.advance_phase(await self.expire_now())
+        await self.cast_round(sid, 1, "ABC")
+        await self.service.advance_phase(await self.expire_now())
+        await self.cast_round(sid, 2, "ACB")
+        pending = await self.service.reconnect(joined[0].token)
+        self.assertEqual(pending.session.phase, "tie_break_voting")
+        self.assertIsNone(pending.session.result)
+        self.assertIsNone(pending.session.phase_deadline_at)
+        self.assertEqual(pending.session.tie_break_candidates, ["B", "C"])
+        self.assertIsNone(await self.repository.final_result(ObjectId(sid)))
+        with self.assertRaisesRegex(ActionRejected, "eligible"):
+            await self.service.submit_vote(sid, "A", 3, "A")
+        await self.service.submit_vote(sid, "A", 3, "B")
+        self.assertEqual((await self.service.reconnect(joined[0].token)).voted_rounds, [1, 2, 3])
+        await self.service.submit_vote(sid, "B", 3, "C")
+        await self.service.submit_vote(sid, "C", 3, "B")
+        final = (await self.service.reconnect(joined[2].token)).session.result
+        self.assertEqual((final.method, final.decision_maker), ("tie_break", "B"))
+        self.assertEqual(final.tie_break_totals.model_dump(), {"A": 0, "B": 2, "C": 1})
+        self.assertEqual(final.combined_totals.model_dump(), {"A": 2, "B": 2, "C": 2})
+
+    async def test_recovery_archives_inactive_run_but_protects_connected_participant(self):
+        await self.service.initialize(configuration())
+        joined = [await self.service.join() for _ in range(3)]
+        connection = await self.service.connect(joined[0].token)
+        sid = ObjectId(joined[0].session.session_id)
+        await self.service.advance_phase(await self.expire_now())
+        await self.service.submit_vote(str(sid), "A", 1, "B")
+        old = datetime.now(timezone.utc) - RECOVERY_GRACE * 2
+        self.service._started_at = old
+        await self.repository.sessions.update_one(
+            {"_id": sid}, {"$set": {"created_at": old, "last_human_activity_at": old}}
+        )
+        with self.assertRaises(SessionFull):
+            await self.service.join()
+        await self.service.disconnect(connection)
+        with self.assertRaises(SessionFull):
+            await self.service.join()
+        await self.repository.sessions.update_one({"_id": sid}, {"$set": {"last_human_activity_at": old}})
+        new = await self.service.join()
+        self.assertNotEqual(new.session.session_id, str(sid))
+        archived = await self.repository.session_by_id(sid)
+        self.assertFalse(archived.is_active)
+        self.assertIsNotNone(archived.abandoned_at)
+        self.assertEqual(await self.repository.votes.count_documents({"session_id": sid}), 1)
+
+    async def test_restart_replaces_only_an_unclaimed_waiting_session_after_config_change(self):
+        await self.service.initialize(configuration())
+        prior = await self.service.snapshot()
+        demo = configuration(demo_mode=True)
+        await self.service.initialize(demo)
+        joined = await self.service.join()
+        self.assertTrue(joined.session.demo_mode)
+        self.assertNotEqual(joined.session.session_id, prior.session_id)
+        await self.service.initialize(configuration())
+        self.assertEqual((await self.service.snapshot()).session_id, joined.session.session_id)
+        self.assertEqual(await self.repository.sessions.count_documents({}), 2)
 
     async def test_result_write_and_successor_activation_can_be_retried(self):
         await self.service.initialize(configuration("BC"))
         joined = await self.service.join()
-        for _ in range(3):
-            self.assertTrue(await self.service.advance_phase(await self.expire_now()))
-        expired = await self.expire_now()
+        session_id = joined.session.session_id
+        self.assertTrue(await self.service.advance_phase(await self.expire_now()))
+        await self.cast_round(session_id, 1, "BBB")
+        self.assertTrue(await self.service.advance_phase(await self.expire_now()))
+        await self.service.submit_vote(session_id, "A", 2, "B")
+        await self.service.submit_vote(session_id, "B", 2, "B")
+        expired = await self.repository.active_session()
 
         with patch.object(self.repository, "transition_phase", side_effect=PyMongoError("test")):
             with self.assertRaises(PyMongoError):
-                await self.service.advance_phase(expired)
+                await self.service.submit_vote(session_id, "C", 2, "B")
         stored = await self.repository.final_result(expired.id)
         self.assertIsNotNone(stored)
         hidden = await self.service.reconnect(joined.token)
@@ -495,7 +577,8 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(hidden.session.result)
 
         with patch("app.sessions.calculate_result", side_effect=AssertionError("Winner was recalculated")):
-            self.assertTrue(await self.service.advance_phase(expired))
+            with self.assertRaisesRegex(ActionRejected, "already recorded"):
+                await self.service.submit_vote(session_id, "C", 2, "A")
         self.assertEqual(
             (await self.service.reconnect(joined.token)).session.result.decision_maker,
             stored.decision_maker,

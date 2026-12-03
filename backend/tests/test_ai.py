@@ -77,7 +77,7 @@ class AIIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async def poll():
             while True:
                 session = await self.service.snapshot()
-                if session.phase == phase:
+                if session.phase == phase or isinstance(phase, tuple) and session.phase in phase:
                     return session
                 await asyncio.sleep(0.02)
 
@@ -127,17 +127,24 @@ class AIIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual([row["player"] for row in participants if "token_hash" in row], [visitor])
         await self.wait_for_phase("round_1_discussion")
-        await self.service.send_chat(waiting.session_id, visitor, 1, "Who would be a fair leader?")
+        await self.service.send_chat(
+            waiting.session_id, visitor, 1, "I believe a good Decision Maker should listen to everyone and remain fair."
+        )
         for round_number in (1, 2):
             await self.wait_for_phase(f"round_{round_number}_voting")
             await self.service.submit_vote(waiting.session_id, visitor, round_number, "B")
-        await self.wait_for_phase("results")
+        await self.finish_if_tied(waiting.session_id, [visitor])
         final = (await self.service.reconnect(joined.token)).session
         self.assertTrue(final.demo_mode)
         self.assertEqual(sum(final.result.combined_totals.model_dump().values()), 6)
         for round_number in (1, 2):
             automated = {message.sender for message in final.messages if message.round == round_number}
             self.assertTrue((set("ABC") - {visitor}).issubset(automated))
+        contextual = {
+            message.sender for message in final.messages
+            if message.round == 1 and f"Player {visitor}" in message.text and "hearing everyone out" in message.text
+        }
+        self.assertEqual(contextual, set("ABC") - {visitor})
         self.assertNotIn("simulated_human", final.model_dump_json())
         self.assertEqual(await self.repository.votes.count_documents({"candidate": None}), 0)
 
@@ -153,15 +160,15 @@ class AIIntegrationTests(unittest.IsolatedAsyncioTestCase):
             round_state = await self.wait_for_phase(f"round_{round_number}_voting")
             for human in humans:
                 await self.service.submit_vote(state.session_id, human.player, round_number, "B")
-            self.assertIsNotNone(round_state.phase_deadline_at)
+            self.assertIsNone(round_state.phase_deadline_at)
 
-        await self.wait_for_phase("results")
+        await self.finish_if_tied(state.session_id, [human.player for human in humans])
         restored = await self.service.reconnect(humans[0].token)
         session_id = ObjectId(state.session_id)
         votes = await self.repository.submitted_votes(session_id)
         self.assertEqual({(vote.round, vote.voter) for vote in votes}, {
             (round_number, player) for round_number in (1, 2) for player in "ABC"
-        })
+        } | ({(3, player) for player in "ABC"} if restored.session.result.tie_break_totals else set()))
         self.assertTrue(all(vote.candidate in ("A", "B", "C") for vote in votes))
         self.assertEqual(sum(restored.session.result.combined_totals.model_dump().values()), 6)
         self.assertEqual({message.sender for message in restored.session.messages}, set(ai_slots))
@@ -179,6 +186,13 @@ class AIIntegrationTests(unittest.IsolatedAsyncioTestCase):
         for hidden_key in ("participant_type", "slot_types", "token_hash"):
             self.assertNotIn(hidden_key, serialized)
         self.assertFalse(self.service._ai._tasks)
+
+    async def finish_if_tied(self, session_id, humans):
+        state = await self.wait_for_phase(("results", "tie_break_voting"))
+        if state.phase == "tie_break_voting":
+            for player in humans:
+                await self.service.submit_vote(session_id, player, 3, state.tie_break_candidates[0])
+            await self.wait_for_phase("results")
 
     async def test_phase_changes_and_shutdown_cancel_delayed_actions(self):
         await self.configure("BC", duration=60)
@@ -201,12 +215,15 @@ class AIIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.repository.messages.count_documents({"session_id": session_id}), 0)
         voting_tasks = set(self.service._ai._tasks)
         self.assertEqual(len(voting_tasks), 2)
-        self.assertTrue(await expire())
+        self.assertFalse(await self.service.advance_phase(await self.repository.active_session()))
+        for player in "ABC":
+            await self.service.submit_vote(str(session_id), player, 1, "B")
         await asyncio.gather(*voting_tasks, return_exceptions=True)
         self.assertTrue(all(task.cancelled() for task in voting_tasks))
-        self.assertEqual(await self.repository.submitted_votes(session_id), [])
+        self.assertEqual(len(await self.repository.submitted_votes(session_id)), 3)
         self.assertTrue(await expire())
-        self.assertTrue(await expire())
+        for player in "ABC":
+            await self.service.submit_vote(str(session_id), player, 2, "B")
         successor = await self.service.start_new(session_id, joined.token)
         next_player = await self.service.join()
         successor_tasks = set(self.service._ai._tasks)
@@ -215,3 +232,20 @@ class AIIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.service.close()
         self.assertTrue(all(task.cancelled() for task in successor_tasks))
         self.assertFalse(await self.repository.chat_history(ObjectId(successor.session_id)))
+
+    async def test_automated_players_cast_restricted_tie_break_votes(self):
+        await self.configure("BC", duration=1)
+        joined = await self.service.join()
+        sid = joined.session.session_id
+        for round_number, choices in ((1, "ABC"), (2, "ACB")):
+            await self.wait_for_phase(f"round_{round_number}_voting")
+            for player, candidate in zip("ABC", choices, strict=True):
+                await self.service.submit_vote(sid, player, round_number, candidate)
+        runoff = await self.wait_for_phase("tie_break_voting")
+        self.assertEqual(runoff.tie_break_candidates, ["B", "C"])
+        await self.service.submit_vote(sid, "A", 3, "B")
+        await self.wait_for_phase("results")
+        votes = await self.repository.submitted_votes(ObjectId(sid))
+        additional = [vote for vote in votes if vote.round == 3]
+        self.assertEqual({vote.voter for vote in additional}, set("ABC"))
+        self.assertTrue(all(vote.candidate in ("B", "C") for vote in additional))

@@ -12,7 +12,8 @@ export default function App() {
   const player = participant?.player;
   const phase = session?.phase;
   const seconds = useDeadline(session?.phase_deadline_at, experiment.serverOffset);
-  const round = phase?.startsWith('round_2') ? 2 : 1;
+  const tieBreak = phase === 'tie_break_voting';
+  const round = tieBreak ? 3 : phase?.startsWith('round_2') ? 2 : 1;
   const disabled = connection !== 'connected' || seconds === 0;
   const view = useRef(null);
   const screen = phase ?? (restoring ? 'restoring' : 'welcome');
@@ -48,8 +49,9 @@ export default function App() {
     content = <Discussion key={phase} round={round} seconds={seconds} messages={session.messages}
       player={player} disabled={disabled} onSend={(text) => experiment.send('chat', round, { text })} />;
   } else if (phase?.endsWith('_voting')) {
-    content = <Voting key={phase} round={round} seconds={seconds} player={player}
-      players={session.players} disabled={disabled} voted={experiment.votedRounds.includes(round)}
+    content = <Voting key={phase} round={round} tieBreak={tieBreak} player={player}
+      players={tieBreak ? session.tie_break_candidates : session.players}
+      disabled={connection !== 'connected'} voted={experiment.votedRounds.includes(round)}
       pending={experiment.pendingRound === round}
       onVote={(candidate) => experiment.send('vote', round, { candidate })} />;
   } else if (phase === 'results') {

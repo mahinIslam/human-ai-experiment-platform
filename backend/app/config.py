@@ -13,7 +13,8 @@ class ExperimentConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     discussion_seconds: PositiveInt = 60
-    voting_seconds: PositiveInt = 30
+    # Accepted when loading historical snapshots and older local YAML files.
+    voting_seconds: PositiveInt | None = None
     demo_mode: bool = False
     slot_types: dict[Player, ParticipantType]
 

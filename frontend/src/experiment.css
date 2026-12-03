@@ -194,6 +194,11 @@ th:first-child { text-align: left; padding-left: .65rem; }
 tbody th, tbody td { border-top: 1px solid var(--line); }
 .results-button { width: 100%; margin-top: 1.6rem; }
 .results > .note { margin-top: 1.5rem; }
+.results .decision-note { margin: 0 0 1.25rem; }
+.results .centered + .decision-note { margin-top: 1.4rem; }
+.extra-totals:not(:empty) { margin-top: 1.4rem; }
+.extra-vote-list { list-style: none; padding: 0; margin: 0; display: grid; gap: .45rem; }
+.extra-vote-list li { display: flex; justify-content: space-between; gap: .5rem; }
 
 .banner { display: flex; align-items: center; justify-content: space-between; gap: .7rem; margin: 0 0 .7rem; padding: .75rem .95rem; border: 1px solid #cfe4eb; border-radius: .67rem; background: #eaf5f8; color: #20485c; line-height: 1.45; }
 .banner-error { color: #793527; background: #fff0ec; border-color: #f1d0c8; }

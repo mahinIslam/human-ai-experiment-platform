@@ -13,6 +13,7 @@ from .config import ExperimentConfig, Player
 from .connections import ConnectionManager, ParticipantConnection
 from .errors import ActionRejected
 from .models import (
+    BallotRound,
     JoinResponse,
     MessageDocument,
     ParticipantDocument,
@@ -38,15 +39,18 @@ NEXT_PHASE: dict[Phase, Phase] = {
     "round_1_voting": "round_2_discussion",
     "round_2_discussion": "round_2_voting",
     "round_2_voting": "results",
+    "tie_break_voting": "results",
 }
 DISCUSSION_PHASES = {"round_1_discussion", "round_2_discussion"}
-VOTING_PHASES = {"round_1_voting", "round_2_voting"}
+VOTING_PHASES = {"round_1_voting", "round_2_voting", "tie_break_voting"}
 DEMO_WAIT_SECONDS = 3
-PHASE_ROUND: dict[Phase, Round] = {
+RECOVERY_GRACE = timedelta(minutes=15)
+PHASE_ROUND: dict[Phase, BallotRound] = {
     "round_1_discussion": 1,
     "round_1_voting": 1,
     "round_2_discussion": 2,
     "round_2_voting": 2,
+    "tie_break_voting": 3,
 }
 
 
@@ -69,6 +73,7 @@ def _public_session(session: SessionDocument) -> PublicSession:
         phase=session.phase,
         phase_deadline_at=session.phase_deadline_at,
         revision=session.revision,
+        tie_break_candidates=session.tie_break_candidates if session.phase == "tie_break_voting" else [],
     )
 
 
@@ -79,6 +84,7 @@ class SessionService:
         self._connections = ConnectionManager()
         self._timer: asyncio.Task[None] | None = None
         self._ai = AICoordinator(self)
+        self._started_at = datetime.now(timezone.utc)
 
     async def initialize(self, config: ExperimentConfig) -> None:
         async with self._lock:
@@ -91,6 +97,15 @@ class SessionService:
                     SessionDocument(config=config, created_at=now)
                 )
             await self._ensure_slots(session)
+            if (
+                session.phase == "waiting"
+                and session.config != config
+                and not await self.repository.has_joined_human(session.id)
+            ):
+                session = await self._replace_session_locked(session, now)
+            if session.phase in VOTING_PHASES and session.phase_deadline_at is not None:
+                # Resume in-progress legacy ballots without their old deadline.
+                session = await self.repository.transition_phase(session, session.phase, None, now) or session
             if session.phase == "waiting" and not await self.repository.open_human_slot(session.id):
                 await self._start_waiting_session(session, now)
             elif session.phase in VOTING_PHASES and await self.repository.round_has_all_votes(
@@ -123,11 +138,7 @@ class SessionService:
         result = await self.repository.final_result(session.id) if session.phase == "results" else None
         public_result = None
         if result is not None:
-            public_result = PublicResult(
-                round_totals=result.round_totals,
-                combined_totals=result.combined_totals,
-                decision_maker=result.decision_maker,
-            )
+            public_result = PublicResult.model_validate(result.model_dump())
         return SessionSnapshot(**_public_session(session).model_dump(), messages=messages, result=public_result)
 
     async def close(self) -> None:
@@ -146,13 +157,14 @@ class SessionService:
     async def join(self) -> JoinResponse:
         async with self._lock:
             session = await self._active_session()
-            if session.phase != "waiting":
-                raise SessionFull
-            slot = await self.repository.open_human_slot(session.id)
+            if await self._can_recover_locked(session, datetime.now(timezone.utc)):
+                session = await self._replace_session_locked(session, datetime.now(timezone.utc))
+            slot = await self.repository.open_human_slot(session.id) if session.phase == "waiting" else None
             if slot is None:
                 raise SessionFull
 
             token = secrets.token_urlsafe(32)
+            await self.repository.touch_participant_activity(session.id, datetime.now(timezone.utc))
             # Reserve the revision first so issuing a token requires no further database write.
             session = await self.repository.increment_revision(session.id)
             if not await self.repository.claim_slot(slot.id, _token_hash(token), datetime.now(timezone.utc)):
@@ -194,13 +206,19 @@ class SessionService:
 
     async def disconnect(self, connection: ParticipantConnection) -> None:
         async with self._lock:
+            was_current = self._connections.is_current(connection)
             self._connections.unregister(connection)
+            if was_current:
+                await self.repository.touch_participant_activity(
+                    ObjectId(connection.session_id), datetime.now(timezone.utc)
+                )
 
     async def _authenticate_locked(self, token: str) -> ParticipantSession:
         session = await self._active_session()
         participant = await self.repository.find_participant(session.id, _token_hash(token))
         if participant is None:
             raise InvalidParticipantToken
+        await self.repository.touch_participant_activity(session.id, datetime.now(timezone.utc))
         return ParticipantSession(player=participant.player, session=await self._snapshot(session))
 
     async def send_chat(
@@ -219,28 +237,32 @@ class SessionService:
                 raise ActionRejected("invalid_chat", "Enter a message of 1–1000 characters") from None
             updated = await self.repository.increment_revision(session.id)
             await self.repository.add_message(message)
+            if session.config.role_for(player) == "human":
+                self._ai.respond_to_human(message)
             self._connections.broadcast(await self._snapshot(updated))
 
     async def submit_vote(
-        self, session_id: str, player: Player, round_number: Round, candidate: Player,
+        self, session_id: str, player: Player, round_number: BallotRound, candidate: Player,
         *, connection: ParticipantConnection | None = None,
     ) -> None:
         async with self._lock:
             session, now = await self._validate_action(
                 session_id, player, round_number, VOTING_PHASES, connection
             )
-            if candidate not in ("A", "B", "C"):
-                raise ActionRejected("invalid_candidate", "Choose player A, B, or C")
+            choices = session.tie_break_candidates if session.phase == "tie_break_voting" else ("A", "B", "C")
+            if candidate not in choices:
+                raise ActionRejected("invalid_candidate", "Choose an eligible player")
             vote = VoteDocument(
                 session_id=session.id, round=round_number, voter=player, candidate=candidate, recorded_at=now
             )
-            if not await self.repository.insert_vote(vote):
-                raise ActionRejected("duplicate_vote", "Your vote for this round is already recorded")
+            accepted = await self.repository.insert_vote(vote)
             if await self.repository.round_has_all_votes(session.id, round_number):
                 await self._transition_locked(session, datetime.now(timezone.utc))
+            if not accepted:
+                raise ActionRejected("duplicate_vote", "Your vote for this round is already recorded")
 
     async def _validate_action(
-        self, session_id: str, player: Player, round_number: Round, allowed_phases: set[str],
+        self, session_id: str, player: Player, round_number: BallotRound, allowed_phases: set[str],
         connection: ParticipantConnection | None,
     ) -> tuple[SessionDocument, datetime]:
         session = await self._active_session()
@@ -258,7 +280,9 @@ class SessionService:
         now = datetime.now(timezone.utc)
         if session.phase not in allowed_phases or PHASE_ROUND.get(session.phase) != round_number:
             raise ActionRejected("wrong_phase", "This action is unavailable in the current phase")
-        if session.phase_deadline_at is None or now >= session.phase_deadline_at:
+        if session.phase in DISCUSSION_PHASES and (
+            session.phase_deadline_at is None or now >= session.phase_deadline_at
+        ):
             raise ActionRejected("deadline_passed", "The phase deadline has passed")
         return session, now
 
@@ -273,17 +297,7 @@ class SessionService:
 
             active = await self._active_session()
             if active.id == completed.id:
-                successor = await self.repository.prepare_successor(
-                    SessionDocument(
-                        config=self._config, created_at=datetime.now(timezone.utc),
-                        previous_session_id=completed.id, is_active=False,
-                    )
-                )
-                await self._ensure_slots(successor)
-                # Stage the successor before archiving so a restart can finish an interrupted reset.
-                await self.repository.archive_session(completed.id)
-                successor = await self.repository.activate_successor(successor)
-                self._schedule(successor)
+                successor = await self._replace_session_locked(completed, datetime.now(timezone.utc))
             else:
                 successor = await self.repository.successor(completed.id)
                 if successor is None:
@@ -301,7 +315,7 @@ class SessionService:
                 return False
             now = datetime.now(timezone.utc)
             deadline = session.phase_deadline_at
-            if deadline is None or now < deadline:
+            if session.phase not in DISCUSSION_PHASES | {"waiting"} or deadline is None or now < deadline:
                 return False
             return await self._transition_locked(session, now) is not None
 
@@ -309,23 +323,22 @@ class SessionService:
         self, expected: SessionDocument, now: datetime
     ) -> SessionDocument | None:
         phase = NEXT_PHASE[expected.phase]
-        if (
-            expected.phase in VOTING_PHASES
-            and expected.phase_deadline_at is not None
-            and now >= expected.phase_deadline_at
-        ):
-            await self.repository.record_abstentions(expected.id, PHASE_ROUND[expected.phase], now)
+        candidates = None
         if phase == "results" and await self.repository.final_result(expected.id) is None:
             votes = await self.repository.submitted_votes(expected.id)
-            await self.repository.save_result(calculate_result(expected.id, votes, now))
+            result = calculate_result(expected.id, votes, now)
+            if result.method == "tie_break_required":
+                phase, candidates = "tie_break_voting", result.tied_players
+            else:
+                await self.repository.save_result(result)
 
         now = datetime.now(timezone.utc)
         deadline = None
         if phase in DISCUSSION_PHASES:
             deadline = now + timedelta(seconds=expected.config.discussion_seconds)
-        elif phase in VOTING_PHASES:
-            deadline = now + timedelta(seconds=expected.config.voting_seconds)
-        session = await self.repository.transition_phase(expected, phase, deadline, now)
+        session = await self.repository.transition_phase(
+            expected, phase, deadline, now, tie_break_candidates=candidates
+        )
         if session is not None:
             self._schedule(session)
             self._connections.broadcast(await self._snapshot(session))
@@ -336,7 +349,7 @@ class SessionService:
         if self._timer is not None and self._timer is not asyncio.current_task():
             self._timer.cancel()
         self._timer = None
-        if session.phase_deadline_at is not None:
+        if session.phase_deadline_at is not None and session.phase in DISCUSSION_PHASES | {"waiting"}:
             self._timer = asyncio.create_task(self._run_timer(session, session.phase_deadline_at))
 
     async def _run_timer(self, expected: SessionDocument, deadline: datetime) -> None:
@@ -354,6 +367,30 @@ class SessionService:
         if session is None:
             raise RuntimeError("The active experiment session must be initialized at startup")
         return session
+
+    async def _can_recover_locked(self, session: SessionDocument, now: datetime) -> bool:
+        if self._connections.has_participants(str(session.id)):
+            return False
+        latest_activity = max(
+            self._started_at, session.last_human_activity_at or session.created_at,
+            session.completed_at or session.created_at,
+        )
+        return now - latest_activity >= RECOVERY_GRACE and (
+            session.phase != "waiting" or await self.repository.has_joined_human(session.id)
+        )
+
+    async def _replace_session_locked(self, previous: SessionDocument, now: datetime) -> SessionDocument:
+        successor = await self.repository.prepare_successor(
+            SessionDocument(config=self._config, created_at=now, previous_session_id=previous.id, is_active=False)
+        )
+        await self._ensure_slots(successor)
+        if previous.phase == "results":
+            await self.repository.archive_session(previous.id)
+        else:
+            await self.repository.abandon_session(previous.id, now)
+        successor = await self.repository.activate_successor(successor)
+        self._schedule(successor)
+        return successor
 
     async def _find_active_locked(self) -> SessionDocument | None:
         session = await self.repository.active_session()

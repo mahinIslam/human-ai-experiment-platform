@@ -52,6 +52,9 @@ class ConnectionManager:
     def is_current(self, connection: ParticipantConnection) -> bool:
         return self._connections.get((connection.session_id, connection.player)) is connection
 
+    def has_participants(self, session_id: str) -> bool:
+        return any(key[0] == session_id for key in self._connections)
+
     def broadcast(self, snapshot: SessionSnapshot) -> None:
         for connection in self._connections.values():
             if connection.session_id == snapshot.session_id:
