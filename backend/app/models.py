@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 from bson import ObjectId
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, NonNegativeInt, StringConstraints
 
-from .config import ExperimentConfig, ParticipantType, Player
+from .config import ExperimentConfig, ParticipantRole, Player
 
 Round = Literal[1, 2]
 TokenHash = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -46,7 +46,7 @@ class SessionDocument(MongoDocument, SessionState):
 class ParticipantDocument(MongoDocument):
     session_id: ObjectId
     player: Player
-    participant_type: ParticipantType
+    participant_type: ParticipantRole
     claimed_at: AwareDatetime | None = None
     token_hash: TokenHash | None = None
 
@@ -90,6 +90,7 @@ class ResultDocument(MongoDocument):
 
 class PublicSession(SessionState):
     session_id: str
+    demo_mode: bool
     players: tuple[Player, Player, Player] = ("A", "B", "C")
 
 

@@ -40,6 +40,7 @@ svg { width: 1.35rem; height: 1.35rem; flex: none; }
 .brand-mark { display: grid; place-items: center; width: 2.4rem; height: 2.4rem; border: 1px solid #456076; border-radius: .65rem; color: #d6f4f6; }
 .identity { flex: none; border: 1px solid #496378; border-radius: 2rem; padding: .5rem .85rem; font-size: .875rem; font-weight: 650; }
 .identity span { color: #c5d7e5; font-weight: 450; }
+.masthead-labels { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: .35rem; }
 
 .page { width: min(100% - 2rem, 52.5rem); margin: clamp(1.5rem, 6vw, 4.25rem) auto 3rem; }
 .surface { border: 1px solid var(--line); background: #fff; border-radius: 1rem; box-shadow: 0 12px 32px rgb(22 49 69 / 6%); }
@@ -110,6 +111,8 @@ h1 { color: var(--navy); font-size: clamp(1.8rem, 5vw, 2.55rem); line-height: 1.
 .you-label { color: var(--teal-dark); font-size: .875rem; }
 .note { display: flex; align-items: center; gap: .6rem; padding: .85rem .95rem; border-radius: .6rem; color: #20485c; background: #eaf4f8; line-height: 1.4; }
 .note svg { width: 1.15rem; height: 1.15rem; color: var(--teal); }
+.discussion-topic { align-items: flex-start; }
+.discussion-topic h2 { font-size: 1rem; margin-bottom: .3rem; }
 .waiting .note { justify-content: center; max-width: 34rem; margin: 0 auto; text-align: left; }
 
 .workspace { padding: clamp(1.05rem, 4.25vw, 2.25rem); }

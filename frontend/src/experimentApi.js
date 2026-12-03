@@ -30,3 +30,9 @@ export function experimentSocket() {
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   return new WebSocket(url);
 }
+
+export async function activeExperiment(signal) {
+  const response = await fetch(new URL('/api/session', apiOrigin), { signal, cache: 'no-store' });
+  if (!response.ok) throw new RequestError(response.status, 'Could not load the experiment');
+  return response.json();
+}

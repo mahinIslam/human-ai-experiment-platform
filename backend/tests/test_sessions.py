@@ -123,7 +123,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
             await self.service.reconnect("x" * 43)
         self.assertEqual(await self.repository.participants.count_documents({}), 3)
         public = (await self.service.snapshot()).model_dump()
-        self.assertEqual(set(public), {"session_id", "phase", "phase_deadline_at", "revision", "players"})
+        self.assertEqual(set(public), {"session_id", "demo_mode", "phase", "phase_deadline_at", "revision", "players"})
         self.assertEqual(public["players"], ("A", "B", "C"))
         self.assertEqual(set(joined.model_dump()), {"player", "session", "token"})
         self.assertEqual(set(returning.model_dump()), {"player", "session", "voted_rounds"})
@@ -272,7 +272,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event["player"], player)
         state = event["session"]
         self.assertEqual(
-            set(state), {"session_id", "phase", "phase_deadline_at", "revision", "players", "messages", "result"}
+            set(state), {"session_id", "demo_mode", "phase", "phase_deadline_at", "revision", "players", "messages", "result"}
         )
         self.assertEqual(state["players"], ["A", "B", "C"])
         self.assertEqual(state["phase"], phase)

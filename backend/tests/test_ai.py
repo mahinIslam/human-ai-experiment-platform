@@ -65,10 +65,11 @@ class AIIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.service = SessionService(self.repository)
         self.addAsyncCleanup(self.service.close)
 
-    async def configure(self, ai_slots, duration=1):
+    async def configure(self, ai_slots, duration=1, demo_mode=False):
         await self.service.initialize(ExperimentConfig(
             discussion_seconds=duration,
             voting_seconds=duration,
+            demo_mode=demo_mode,
             slot_types={player: "ai" if player in ai_slots else "human" for player in "ABC"},
         ))
 
@@ -90,6 +91,55 @@ class AIIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_complete_one_human_two_ai_flow(self):
         await self.complete_experiment("BC")
+
+    async def test_demo_three_human_condition(self):
+        await self.complete_demo("")
+
+    async def test_demo_two_human_one_ai_condition(self):
+        await self.complete_demo("B")
+
+    async def test_demo_one_human_two_ai_condition(self):
+        await self.complete_demo("AB")
+
+    async def complete_demo(self, ai_slots):
+        await self.configure(ai_slots, demo_mode=True)
+        waiting = await self.service.snapshot()
+        self.assertTrue(waiting.demo_mode)
+        self.assertIsNone(waiting.phase_deadline_at)
+        joined_at = datetime.now(timezone.utc)
+        joined = await self.service.join()
+        visitor = next(player for player in "ABC" if player not in ai_slots)
+        session_id = ObjectId(waiting.session_id)
+        self.assertEqual(joined.player, visitor)
+        self.assertEqual(joined.session.phase, "waiting")
+        self.assertGreater((joined.session.phase_deadline_at - joined_at).total_seconds(), 2.9)
+        self.assertLess((joined.session.phase_deadline_at - joined_at).total_seconds(), 3.5)
+        self.assertEqual((await self.service.reconnect(joined.token)).session, joined.session)
+        self.assertEqual(await self.repository.chat_history(session_id), [])
+        stored = await self.repository.active_session()
+        self.assertTrue(stored.config.demo_mode)
+        participants = await self.repository.participants.find({"session_id": session_id}).to_list()
+        self.assertEqual(
+            {row["player"]: row["participant_type"] for row in participants},
+            {player: (
+                "ai" if player in ai_slots else "human" if player == visitor else "simulated_human"
+            ) for player in "ABC"},
+        )
+        self.assertEqual([row["player"] for row in participants if "token_hash" in row], [visitor])
+        await self.wait_for_phase("round_1_discussion")
+        await self.service.send_chat(waiting.session_id, visitor, 1, "Who would be a fair leader?")
+        for round_number in (1, 2):
+            await self.wait_for_phase(f"round_{round_number}_voting")
+            await self.service.submit_vote(waiting.session_id, visitor, round_number, "B")
+        await self.wait_for_phase("results")
+        final = (await self.service.reconnect(joined.token)).session
+        self.assertTrue(final.demo_mode)
+        self.assertEqual(sum(final.result.combined_totals.model_dump().values()), 6)
+        for round_number in (1, 2):
+            automated = {message.sender for message in final.messages if message.round == round_number}
+            self.assertTrue((set("ABC") - {visitor}).issubset(automated))
+        self.assertNotIn("simulated_human", final.model_dump_json())
+        self.assertEqual(await self.repository.votes.count_documents({"candidate": None}), 0)
 
     async def complete_experiment(self, ai_slots):
         await self.configure(ai_slots)

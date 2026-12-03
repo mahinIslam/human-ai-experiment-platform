@@ -41,6 +41,7 @@ NEXT_PHASE: dict[Phase, Phase] = {
 }
 DISCUSSION_PHASES = {"round_1_discussion", "round_2_discussion"}
 VOTING_PHASES = {"round_1_voting", "round_2_voting"}
+DEMO_WAIT_SECONDS = 3
 PHASE_ROUND: dict[Phase, Round] = {
     "round_1_discussion": 1,
     "round_1_voting": 1,
@@ -64,6 +65,7 @@ def _token_hash(token: str) -> str:
 def _public_session(session: SessionDocument) -> PublicSession:
     return PublicSession(
         session_id=str(session.id),
+        demo_mode=session.config.demo_mode,
         phase=session.phase,
         phase_deadline_at=session.phase_deadline_at,
         revision=session.revision,
@@ -90,7 +92,7 @@ class SessionService:
                 )
             await self._ensure_slots(session)
             if session.phase == "waiting" and not await self.repository.open_human_slot(session.id):
-                await self._transition_locked(session, now)
+                await self._start_waiting_session(session, now)
             elif session.phase in VOTING_PHASES and await self.repository.round_has_all_votes(
                 session.id, PHASE_ROUND[session.phase]
             ):
@@ -99,13 +101,14 @@ class SessionService:
                 self._schedule(session)
 
     async def _ensure_slots(self, session: SessionDocument) -> None:
-        for player, participant_type in session.config.slot_types.items():
+        for player in session.config.slot_types:
+            participant_type = session.config.role_for(player)
             await self.repository.ensure_slot(
                 ParticipantDocument(
                     session_id=session.id,
                     player=player,
                     participant_type=participant_type,
-                    claimed_at=session.created_at if participant_type == "ai" else None,
+                    claimed_at=session.created_at if participant_type != "human" else None,
                 )
             )
 
@@ -155,12 +158,26 @@ class SessionService:
             if not await self.repository.claim_slot(slot.id, _token_hash(token), datetime.now(timezone.utc)):
                 raise SessionFull
             if not await self.repository.open_human_slot(session.id):
-                updated = await self._transition_locked(session, datetime.now(timezone.utc))
+                updated = await self._start_waiting_session(session, datetime.now(timezone.utc))
                 if updated is not None:
                     return JoinResponse(player=slot.player, token=token, session=await self._snapshot(updated))
             snapshot = await self._snapshot(session)
             self._connections.broadcast(snapshot)
             return JoinResponse(player=slot.player, token=token, session=snapshot)
+
+    async def _start_waiting_session(self, session: SessionDocument, now: datetime) -> SessionDocument | None:
+        if not session.config.demo_mode:
+            return await self._transition_locked(session, now)
+        if session.phase_deadline_at is None:
+            updated = await self.repository.transition_phase(
+                session, "waiting", now + timedelta(seconds=DEMO_WAIT_SECONDS), now
+            )
+            if updated is None:
+                return None
+            session = updated
+        self._schedule(session)
+        self._connections.broadcast(await self._snapshot(session))
+        return session
 
     async def reconnect(self, token: str) -> ReconnectResponse:
         async with self._lock:

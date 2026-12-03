@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, PositiveInt, field_validator
 
 Player = Literal["A", "B", "C"]
 ParticipantType = Literal["human", "ai"]
+ParticipantRole = Literal["human", "ai", "simulated_human"]
 
 
 class ExperimentConfig(BaseModel):
@@ -13,7 +14,15 @@ class ExperimentConfig(BaseModel):
 
     discussion_seconds: PositiveInt = 60
     voting_seconds: PositiveInt = 30
+    demo_mode: bool = False
     slot_types: dict[Player, ParticipantType]
+
+    def role_for(self, player: Player) -> ParticipantRole:
+        configured = self.slot_types[player]
+        if self.demo_mode and configured == "human":
+            visitor = min(label for label, kind in self.slot_types.items() if kind == "human")
+            return "human" if player == visitor else "simulated_human"
+        return configured
 
     @field_validator("slot_types")
     @classmethod

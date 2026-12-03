@@ -18,14 +18,15 @@ logger = logging.getLogger(__name__)
 PLAYERS: tuple[Player, ...] = ("A", "B", "C")
 RECENT_MESSAGES = 12
 NOMINATION = re.compile(
-    r"\b(?:vote for|support|pick|nominate|lean(?:ing)? toward)\s+(?:player\s+)?([abc])\b",
+    r"\b(?:vote for|support|pick|nominate|choose|trust|lean(?:ing)? toward)\s+(?:player\s+)?([abc])\b",
     re.IGNORECASE,
 )
 TRAITS = {
     "hearing everyone out": r"listen|hear everyone|hear from everyone|everyone gets a say",
-    "explaining the reasoning": r"explain|reasoning|transparent|justify",
-    "keeping us on track": r"organize|organise|summari[sz]|on track|keep us focused",
+    "explaining the reasoning": r"explain|reasoning|transparent|justify|logic|evidence",
+    "keeping us on track": r"organize|organise|summari[sz]|on track|keep us focused|leadership|lead the group",
     "making a fair call": r"fair|impartial|unbiased|objective",
+    "earning the group's trust": r"trust|reliab|dependab|accountab",
 }
 
 
@@ -56,12 +57,30 @@ def discussion_message(
                 f"Player {message.sender}, if we chose Player {candidate}, what should they focus on?",
             )
         if trait:
+            if message.text.rstrip().endswith("?"):
+                return pick(
+                    f"Player {message.sender}, I'd look for someone who's shown they're good at {trait}.",
+                    f"Player {message.sender}, I'd judge that by how they've handled different views so far.",
+                )
             return pick(
                 f"Good point, Player {message.sender}. I'd also value someone who focuses on {trait}.",
                 f"I agree about {trait}, Player {message.sender}. Who do you think would do that well?",
             )
+        if message.text.rstrip().endswith("?"):
+            return pick(
+                f"Player {message.sender}, I'd look at who has listened and explained their reasoning so far.",
+                f"Player {message.sender}, for me it comes down to who can make a fair call when we disagree.",
+            )
 
     if round_number == 2:
+        for message in reversed([item for item in others if item.round == 1]):
+            previous_pick = NOMINATION.search(message.text)
+            if previous_pick:
+                candidate = previous_pick[1].upper()
+                return pick(
+                    f"Player {candidate} came up last round. What's the strongest reason to trust them with the decision?",
+                    f"We discussed Player {candidate} earlier. Has anything changed your mind?",
+                )
         prior_trait = next(
             (trait for message in reversed(others) if (trait := _trait(message.text))),
             None,
@@ -128,7 +147,7 @@ class AICoordinator:
         remaining = (session.phase_deadline_at - datetime.now(timezone.utc)).total_seconds()
         if remaining <= 0:
             return
-        players = [player for player in PLAYERS if session.config.slot_types[player] == "ai"]
+        players = [player for player in PLAYERS if session.config.role_for(player) != "human"]
         self._rng.shuffle(players)
         for position, player in enumerate(players):
             task = asyncio.create_task(self._participate(session, round_number, player, position, remaining))

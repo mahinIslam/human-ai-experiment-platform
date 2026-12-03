@@ -7,12 +7,13 @@ const FORMAT = [
   ['clock', 'About 2–3 minutes', 'After the experiment starts'],
 ];
 
-export function Welcome({ busy, onJoin }) {
+export function Welcome({ busy, onJoin, demo }) {
   return (
     <section className="surface welcome">
       <div className="screen-icon"><Icon name="people" /></div>
       <h1 tabIndex="-1">Welcome to the experiment</h1>
-      <p className="intro">You’ll discuss who should be your group’s <strong>Decision Maker</strong>, then vote at the end of each round.</p>
+      <p className="intro">Imagine your group will participate in a future collaborative decision-making task. One participant must represent the group and make the final decision on its behalf. Your objective is to discuss each participant’s suitability and elect the most trustworthy, fair, and capable <strong>Decision Maker</strong>.</p>
+      {demo && <p className="intro">This is a demonstration. You can complete it in this tab.</p>}
       <ul className="format-grid">
         {FORMAT.map(([icon, title, detail]) => (
           <li key={title}>
@@ -29,12 +30,18 @@ export function Welcome({ busy, onJoin }) {
   );
 }
 
-export function Waiting({ player, players }) {
+export function Waiting({ player, players, demo, seconds }) {
+  let status = 'Please keep this tab open while you wait.';
+  if (demo) {
+    status = seconds === null ? 'Preparing the demonstration…' :
+      seconds > 0 ? `Discussion starts in ${seconds} ${seconds === 1 ? 'second' : 'seconds'}.` :
+        'Starting the discussion…';
+  }
   return (
     <section className="surface centered waiting">
       <div className="screen-icon"><Icon name="clock" /></div>
       <h1 tabIndex="-1">Waiting for the experiment to begin</h1>
-      <p className="intro">You’re Player {player}. The first discussion starts automatically when the group is ready.</p>
+      <p className="intro">You’re Player {player}. {demo ? 'The first discussion will start automatically.' : 'The first discussion starts automatically when the group is ready.'}</p>
       <ul className="player-row" aria-label="Group participants">
         {players.map((label) => (
           <li key={label}>
@@ -44,12 +51,22 @@ export function Waiting({ player, players }) {
           </li>
         ))}
       </ul>
-      <p className="note"><Icon name="clock" /> Please keep this tab open while you wait.</p>
+      <p className="note" role="status"><Icon name="clock" /> {status}</p>
     </section>
   );
 }
 
 const messageTime = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+const DISCUSSION_TOPICS = {
+  1: [
+    'Leadership and suitability',
+    'What qualities should a good Decision Maker have, and who among the three participants would be most suitable for this responsibility?',
+  ],
+  2: [
+    'Trust and final selection',
+    'Based on the previous discussion, who would you trust to represent the group and make a fair final decision? Explain your reasoning before casting your final vote.',
+  ],
+};
 
 export function Discussion({ round, seconds, messages, player, disabled, onSend }) {
   const [draft, setDraft] = useState('');
@@ -70,7 +87,13 @@ export function Discussion({ round, seconds, messages, player, disabled, onSend 
   return (
     <section className="surface workspace">
       <PhaseHeading title="Group discussion" round={round} seconds={seconds} />
-      <p className="note"><Icon name="chat" /> Discuss who would be the most suitable Decision Maker for your group.</p>
+      <div className="note discussion-topic">
+        <Icon name="chat" />
+        <div>
+          <h2>{DISCUSSION_TOPICS[round][0]}</h2>
+          <p>{DISCUSSION_TOPICS[round][1]}</p>
+        </div>
+      </div>
       <div className="transcript" ref={transcript} role="log" aria-label="Group discussion messages"
         onScroll={(event) => {
           const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
