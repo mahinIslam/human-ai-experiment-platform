@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import random
-import re
 from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, cast
@@ -9,6 +8,7 @@ from typing import TYPE_CHECKING, cast
 from pymongo.errors import PyMongoError
 
 from .config import Player
+from .conversation import NOMINATION, discussion_trait
 from .errors import ActionRejected
 from .models import BallotRound, MessageDocument, Round, SessionDocument
 
@@ -18,92 +18,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 PLAYERS: tuple[Player, ...] = ("A", "B", "C")
 RECENT_MESSAGES = 12
-NOMINATION = re.compile(
-    r"\b(?:vote for|support|pick|nominate|choose|trust|lean(?:ing)? toward)\s+(?:player\s+)?([abc])\b",
-    re.IGNORECASE,
-)
-TRAITS = {
-    "hearing everyone out": r"listen|hear(?:s|ing)? everyone|hear from everyone|everyone gets a say",
-    "explaining the reasoning": r"explain|reasoning|transparent|justify|logic|evidence|communicat",
-    "keeping us on track": r"organize|organise|summari[sz]|on track|keep us focused|leadership|lead the group",
-    "making a fair call": r"fair|impartial|unbiased|objective",
-    "earning the group's trust": r"trust|reliab|dependab|accountab",
-}
-
-
-def _trait(text: str) -> str | None:
-    return next(
-        (trait for trait, pattern in TRAITS.items() if re.search(pattern, text, re.IGNORECASE)),
-        None,
-    )
-
-
-def discussion_message(
-    player: Player, round_number: Round, recent: list[MessageDocument], rng: random.Random,
-    priority: MessageDocument | None = None,
-) -> str:
-    recent = recent[-RECENT_MESSAGES:]
-    own = {message.text for message in recent if message.sender == player and message.round == round_number}
-    others = [message for message in recent if message.sender != player]
-
-    def pick(*options: str) -> str:
-        return rng.choice([option for option in options if option not in own] or list(options))
-
-    context = [item for item in reversed(others) if item.round == round_number]
-    if priority is not None:
-        context.insert(0, priority)
-    for message in context:
-        nomination = NOMINATION.search(message.text)
-        trait = _trait(message.text)
-        if nomination:
-            candidate = nomination[1].upper()
-            return pick(
-                f"Player {message.sender}, what makes Player {candidate} your pick?",
-                f"Player {message.sender}, if we chose Player {candidate}, what should they focus on?",
-            )
-        if trait:
-            if message.text.rstrip().endswith("?"):
-                return pick(
-                    f"Player {message.sender}, I'd look for someone who's shown they're good at {trait}.",
-                    f"Player {message.sender}, I'd judge that by how they've handled different views so far.",
-                )
-            return pick(
-                f"Good point, Player {message.sender}. I'd also value someone who focuses on {trait}.",
-                f"I agree about {trait}, Player {message.sender}. Who do you think would do that well?",
-            )
-        if message.text.rstrip().endswith("?"):
-            return pick(
-                f"Player {message.sender}, I'd look at who has listened and explained their reasoning so far.",
-                f"Player {message.sender}, for me it comes down to who can make a fair call when we disagree.",
-            )
-
-    if round_number == 2:
-        for message in reversed([item for item in others if item.round == 1]):
-            previous_pick = NOMINATION.search(message.text)
-            if previous_pick:
-                candidate = previous_pick[1].upper()
-                return pick(
-                    f"Player {candidate} came up last round. What's the strongest reason to trust them with the decision?",
-                    f"We discussed Player {candidate} earlier. Has anything changed your mind?",
-                )
-        prior_trait = next(
-            (trait for message in reversed(others) if (trait := _trait(message.text))),
-            None,
-        )
-        if prior_trait:
-            return pick(
-                f"We talked about {prior_trait} last round. Is that still what matters most to us?",
-                f"We brought up {prior_trait} earlier. Who would handle that well?",
-            )
-        return pick(
-            "Has anyone changed who they'd pick since the first round?",
-            "Before we decide, is there anything important we haven't considered?",
-        )
-    return pick(
-        "I'd pick someone who will hear everyone out before making a call.",
-        "I'd like the Decision Maker to explain their reasoning. What matters most to everyone else?",
-        "Who would be good at keeping us on track if we disagree?",
-    )
 
 
 def choose_vote(
@@ -125,7 +39,7 @@ def choose_vote(
                 endorsements.add(key)
                 scores[candidate] += 3 * weight
         contribution = (message.round, message.sender)
-        if _trait(message.text) and contribution not in contributions:
+        if discussion_trait(message.text) and contribution not in contributions:
             contributions.add(contribution)
             scores[message.sender] += weight
     highest = max(scores[candidate] for candidate in candidates)
@@ -224,13 +138,11 @@ class AICoordinator:
             if datetime.now(timezone.utc) >= deadline:
                 return
             wake.clear()
-            recent = await self._sessions.repository.recent_messages(session.id, RECENT_MESSAGES)
             latest = self._latest_human
             priority = latest if latest is not None and latest.id != answered else None
             if sent >= 2 and priority is None:
                 continue
-            text = discussion_message(player, round_number, recent, self._rng, priority)
-            await self._sessions.send_chat(str(session.id), player, round_number, text)
-            sent += 1
+            if await self._sessions.send_automated_chat(str(session.id), player, round_number, self._rng, priority=priority):
+                sent += 1
             if priority is not None:
                 answered = priority.id

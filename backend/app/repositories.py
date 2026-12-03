@@ -185,7 +185,7 @@ class ExperimentRepository:
         return document is not None
 
     async def add_message(self, message: MessageDocument) -> None:
-        await self.messages.insert_one(message.model_dump(by_alias=True))
+        await self.messages.insert_one(message.model_dump(by_alias=True, exclude_none=True))
 
     async def chat_history(self, session_id: ObjectId) -> list[MessageDocument]:
         documents = await self.messages.find({"session_id": session_id}).sort(

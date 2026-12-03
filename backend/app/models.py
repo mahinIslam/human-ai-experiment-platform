@@ -63,6 +63,7 @@ class MessageDocument(MongoDocument):
     sender: Player
     text: ChatText
     created_at: AwareDatetime
+    template_id: str | None = None
 
 
 class VoteDocument(MongoDocument):

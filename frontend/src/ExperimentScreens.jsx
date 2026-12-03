@@ -7,13 +7,12 @@ const FORMAT = [
   ['clock', 'Timed discussions', 'Voting is untimed'],
 ];
 
-export function Welcome({ busy, onJoin, demo }) {
+export function Welcome({ busy, onJoin }) {
   return (
     <section className="surface welcome">
       <div className="screen-icon"><Icon name="people" /></div>
       <h1 tabIndex="-1">Welcome to the experiment</h1>
-      <p className="intro">Imagine your group will participate in a future collaborative decision-making task. One participant must represent the group and make the final decision on its behalf. Your objective is to discuss each participant’s suitability and elect the most trustworthy, fair, and capable <strong>Decision Maker</strong>.</p>
-      {demo && <p className="intro">This is a demonstration. You can complete it in this tab.</p>}
+      <p className="intro">Your group will participate in a collaborative decision-making task. One participant will be selected to represent the group and make the final decision on its behalf. Through two rounds of discussion and voting, your objective is to evaluate each participant's suitability and elect the most trustworthy, fair, and capable <strong>Decision Maker</strong>.</p>
       <ul className="format-grid">
         {FORMAT.map(([icon, title, detail]) => (
           <li key={title}>
@@ -30,10 +29,10 @@ export function Welcome({ busy, onJoin, demo }) {
   );
 }
 
-export function Waiting({ player, players, demo, seconds }) {
+export function Waiting({ player, players, autoStart, seconds }) {
   let status = 'Please keep this tab open while you wait.';
-  if (demo) {
-    status = seconds === null ? 'Preparing the demonstration…' :
+  if (autoStart) {
+    status = seconds === null ? 'Preparing the experiment…' :
       seconds > 0 ? `Discussion starts in ${seconds} ${seconds === 1 ? 'second' : 'seconds'}.` :
         'Starting the discussion…';
   }
@@ -41,7 +40,7 @@ export function Waiting({ player, players, demo, seconds }) {
     <section className="surface centered waiting">
       <div className="screen-icon"><Icon name="clock" /></div>
       <h1 tabIndex="-1">Waiting for the experiment to begin</h1>
-      <p className="intro">You’re Player {player}. {demo ? 'The first discussion will start automatically.' : 'The first discussion starts automatically when the group is ready.'}</p>
+      <p className="intro">You’re Player {player}. {autoStart ? 'The first discussion will start automatically.' : 'The first discussion starts automatically when the group is ready.'}</p>
       <ul className="player-row" aria-label="Group participants">
         {players.map((label) => (
           <li key={label}>

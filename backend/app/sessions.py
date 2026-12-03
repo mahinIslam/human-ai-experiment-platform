@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import random
 import secrets
 from base64 import urlsafe_b64encode
 from datetime import datetime, timedelta, timezone
@@ -13,6 +14,7 @@ from pymongo.errors import PyMongoError
 from .ai import AICoordinator
 from .config import ExperimentConfig, Player
 from .connections import ConnectionManager, ParticipantConnection
+from .conversation import discussion_message
 from .errors import ActionRejected
 from .models import (
     BallotRound,
@@ -269,12 +271,36 @@ class SessionService:
                 )
             except ValidationError:
                 raise ActionRejected("invalid_chat", "Enter a message of 1–1000 characters") from None
-            updated = await self.repository.increment_revision(session.id)
-            await self.repository.add_message(message)
+            await self._record_chat_locked(session, message)
             coordinator = self._automated.get(session.id)
             if coordinator is not None and session.config.role_for(player) == "human":
                 coordinator.respond_to_human(message)
-            self._connections.broadcast(await self._snapshot(updated))
+
+    async def send_automated_chat(
+        self, session_id: str, player: Player, round_number: Round, rng: random.Random,
+        *, priority: MessageDocument | None = None,
+    ) -> bool:
+        async with self._lock:
+            session, now = await self._validate_action(
+                session_id, player, round_number, DISCUSSION_PHASES, None
+            )
+            human_players = {slot for slot in session.config.slot_types if session.config.role_for(slot) == "human"}
+            if player in human_players:
+                raise ActionRejected("invalid_player", "This player cannot send automated messages")
+            history = await self.repository.chat_history(session.id)
+            line = discussion_message(player, round_number, history, rng, priority=priority, human_players=human_players)
+            if line is None:
+                return False
+            await self._record_chat_locked(session, MessageDocument(
+                session_id=session.id, round=round_number, sender=player, text=line.text,
+                created_at=now, template_id=line.template_id,
+            ))
+            return True
+
+    async def _record_chat_locked(self, session: SessionDocument, message: MessageDocument) -> None:
+        updated = await self.repository.increment_revision(session.id)
+        await self.repository.add_message(message)
+        self._connections.broadcast(await self._snapshot(updated))
 
     async def submit_vote(
         self, session_id: str, player: Player, round_number: BallotRound, candidate: Player,

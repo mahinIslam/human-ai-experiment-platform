@@ -7,7 +7,8 @@ from uuid import uuid4
 
 from bson import ObjectId
 
-from app.ai import choose_vote, discussion_message
+from app.ai import choose_vote
+from app.conversation import discussion_message
 from app.config import ExperimentConfig
 from app.database import create_client
 from app.models import MessageDocument
@@ -16,26 +17,65 @@ from app.sessions import SessionService
 
 
 class AIPolicyTests(unittest.TestCase):
-    def test_round_openers_and_nomination_response(self):
-        rng = random.Random(2)
-        first = discussion_message("A", 1, [], rng)
-        self.assertIn(first, (
-            "I'd pick someone who will hear everyone out before making a call.",
-            "I'd like the Decision Maker to explain their reasoning. What matters most to everyone else?",
-            "Who would be good at keeping us on track if we disagree?",
-        ))
-        self.assertNotEqual(first, discussion_message("A", 2, [], rng))
-        endorsement = self.message("B", 2, "I would vote for Player C.")
-        reply = discussion_message("A", 2, [endorsement], rng)
-        self.assertIn("Player B", reply)
-        self.assertIn("Player C", reply)
-        follow_up = discussion_message("A", 2, [endorsement, self.message("A", 2, reply)], rng)
-        self.assertNotEqual(reply, follow_up)
+    def test_openers_have_distinct_perspectives_and_vary_across_sessions(self):
+        openings = {
+            player: {discussion_message(player, 1, [], random.Random(seed)).text for seed in range(10)}
+            for player in "ABC"
+        }
+        for player, cues in {
+            "A": ("quieter voices", "a view you disagree with"),
+            "B": ("competence", "evidence"),
+            "C": ("a minute left", "workable plan"),
+        }.items():
+            self.assertEqual(len(openings[player]), 2)
+            self.assertTrue(all(any(cue in line for cue in cues) for line in openings[player]))
+        self.assertEqual(len(set.union(*openings.values())), 6)
+
+    def test_candidate_nominations_and_questions_are_addressed(self):
+        endorsement = self.message("B", 1, "I would vote for Player C.")
+        nomination = discussion_message("A", 1, [endorsement], random.Random(2))
+        self.assertIn("Player B", nomination.text)
+        self.assertIn("Player C", nomination.text)
+        response_to_own_nomination = discussion_message("C", 1, [endorsement], random.Random(2))
+        self.assertIn("I'd take responsibility", response_to_own_nomination.text)
+        self.assertNotIn("Player C", response_to_own_nomination.text)
+        question = self.message("A", 1, "What makes Player C a good representative?")
+        reply = discussion_message("B", 1, [question], random.Random(4))
+        self.assertIn("Player A", reply.text)
+        self.assertIn("Player C's suitability", reply.text)
+        self.assertNotEqual(nomination.template_id, reply.template_id)
+        peer_question = self.message("A", 1, "Player C, would Player B be able to listen to objections?")
+        peer_reply = discussion_message("C", 1, [peer_question], random.Random(4))
+        self.assertIn("Player B's suitability", peer_reply.text)
+
+    def test_repeated_context_cannot_reuse_a_template_with_different_player_names(self):
+        first_prompt = self.message("C", 1, "I'd support Player B.")
+        first = discussion_message("A", 1, [first_prompt], random.Random(0))
+        second_prompt = self.message("B", 1, "I'd support Player C.")
+        prior = self.message("A", 1, first.text, template_id=first.template_id)
+        reply = discussion_message("A", 1, [first_prompt, prior, second_prompt], random.Random(0), priority=second_prompt)
+        self.assertNotEqual(first.template_id, reply.template_id)
+        self.assertIn("Player C", reply.text)
+
+    def test_legacy_and_other_players_messages_also_prevent_repeat(self):
+        prompt = self.message("C", 1, "I'd support Player B.")
+        original = discussion_message("A", 1, [prompt], random.Random(0))
+        legacy = self.message("B", 1, original.text.replace("Player C", "Player A"))
+        alternative = discussion_message("A", 1, [prompt, legacy], random.Random(0), priority=prompt)
+        self.assertNotEqual(original.template_id, alternative.template_id)
+        self.assertNotEqual(original.text, alternative.text)
 
     def test_round_two_carries_forward_relevant_context(self):
         message = self.message("C", 1, "The Decision Maker should listen to the whole group.")
-        reply = discussion_message("A", 2, [message], random.Random(4))
-        self.assertIn("hearing everyone out", reply)
+        for player in "AB":
+            reply = discussion_message(player, 2, [message], random.Random(4), human_players={"C"})
+            self.assertIn("hearing everyone out", reply.text)
+            self.assertIn(":continuity:", reply.template_id)
+            self.assertNotIn("votes", reply.text)
+        nomination = self.message("C", 1, "I nominate Player B.")
+        reply = discussion_message("A", 2, [nomination], random.Random(4), human_players={"C"})
+        self.assertIn("Player B", reply.text)
+        self.assertIn(":preference:", reply.template_id)
 
     def test_vote_weights_recent_context_and_falls_back_to_all_valid_choices(self):
         old = self.message("B", 1, "I vote for Player A.")
@@ -47,10 +87,10 @@ class AIPolicyTests(unittest.TestCase):
         self.assertEqual(fallback, {"A", "B", "C"})
 
     @staticmethod
-    def message(player, round_number, text):
+    def message(player, round_number, text, template_id=None):
         return MessageDocument(
             session_id=ObjectId(), sender=player, round=round_number,
-            text=text, created_at=datetime.now(timezone.utc),
+            text=text, created_at=datetime.now(timezone.utc), template_id=template_id,
         )
 
 
@@ -110,7 +150,7 @@ class AIIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(first.token, second.token)
         self.assertEqual(second.session.phase, "waiting")
 
-        async def finish(joined, text, nominee):
+        async def finish(joined, text, nominee, discussion_key):
             sid = joined.session.session_id
             await self.wait_for_phase("round_1_discussion", sid)
             connection = await self.service.connect(joined.token)
@@ -131,11 +171,21 @@ class AIIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual({message.sender for message in final.messages if message.text != text}, {"B", "C"})
             self.assertEqual([message.text for message in final.messages if message.sender == joined.player], [text])
+            rows = await self.repository.chat_history(ObjectId(sid))
+            automated = [row for row in rows if row.sender != joined.player]
+            self.assertEqual(len({row.text for row in automated}), len(automated))
+            self.assertEqual(len({row.template_id for row in automated}), len(automated))
+            for number in (1, 2):
+                self.assertEqual(
+                    {row.sender for row in automated if row.round == number and discussion_key in row.text},
+                    {"B", "C"},
+                )
+            self.assertNotIn("template_id", final.model_dump_json())
             return final
 
         first_final, second_final = await asyncio.gather(
-            finish(first, "Fairness matters in session one.", "B"),
-            finish(second, "Listening matters in session two.", "C"),
+            finish(first, "Fairness matters in session one.", "B", "making a fair call"),
+            finish(second, "Listening matters in session two.", "C", "hearing everyone out"),
         )
 
         completed_id = ObjectId(first.session.session_id)
@@ -156,6 +206,20 @@ class AIIntegrationTests(unittest.IsolatedAsyncioTestCase):
         later = await self.service.join()
         self.assertNotEqual(later.session.session_id, restarted.session.session_id)
         self.assertEqual(await self.repository.sessions.count_documents({}), 4)
+
+    async def test_simultaneous_automated_turns_use_persisted_history(self):
+        await self.configure("BC", duration=60)
+        joined = await self.service.join()
+        sid = joined.session.session_id
+        coordinator = self.service._automated[ObjectId(sid)]
+        await asyncio.gather(*coordinator.cancel_pending(), return_exceptions=True)
+        sent = await asyncio.gather(*(
+            self.service.send_automated_chat(sid, "B", 1, random.Random(0)) for _ in range(3)
+        ))
+        self.assertEqual(sent, [True, True, False])
+        messages = await self.repository.chat_history(ObjectId(sid))
+        self.assertEqual(len({message.text for message in messages}), 2)
+        self.assertEqual(len({message.template_id for message in messages}), 2)
 
     async def complete_demo(self, ai_slots):
         await self.configure(ai_slots, demo_mode=True)
