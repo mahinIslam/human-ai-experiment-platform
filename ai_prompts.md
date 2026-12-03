@@ -2016,6 +2016,3 @@ First report how many actual prompts you were able to retrieve, which model and 
 
 ```
 
-## ChatGPT conversation history
-
-Pending user-provided prompts. The separate ChatGPT conversations, exact models, reasoning settings, and tool records are unavailable in the Codex sources used above.
