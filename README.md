@@ -84,3 +84,7 @@ The Docker production build and **40 regression tests passed**, covering all thr
 The [GitHub Actions workflow](.github/workflows/pages.yml) builds the frontend for GitHub Pages at `/human-ai-experiment-platform/`. Select **GitHub Actions** as the Pages source and set the repository variable `VITE_API_ORIGIN` to the backend’s HTTPS origin.
 
 The [Render blueprint](render.yaml) configures a single FastAPI worker with WebSocket support and loads [config.public.yml](config.public.yml). Set `MONGODB_URI` as a secret using a separate MongoDB Atlas database. Set `ALLOWED_ORIGINS` to the Pages origin, such as `https://mahinislam.github.io`. The frontend uses WSS for an HTTPS backend. The blueprint requires a manual backend deploy. Public availability has not been verified.
+
+## Application Preview
+
+![Screenshots of the welcome screen, waiting room, group discussion, voting, and final results](application-preview.png)
