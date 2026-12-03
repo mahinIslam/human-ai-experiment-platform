@@ -2,6 +2,7 @@ import asyncio
 import logging
 import random
 import re
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, cast
 
@@ -132,8 +133,9 @@ def choose_vote(
 
 
 class AICoordinator:
-    def __init__(self, sessions: "SessionService") -> None:
+    def __init__(self, sessions: "SessionService", on_idle: Callable[["AICoordinator"], None]) -> None:
         self._sessions = sessions
+        self._on_idle = on_idle
         self._rng = random.Random()
         self._tasks: set[asyncio.Task[None]] = set()
         self._wake: dict[Player, asyncio.Event] = {}
@@ -152,12 +154,7 @@ class AICoordinator:
             task.cancel()
         return pending
 
-    def schedule(self, session: SessionDocument, round_number: BallotRound | None) -> None:
-        self.cancel_pending()
-        self._wake.clear()
-        self._latest_human = None
-        if round_number is None:
-            return
+    def schedule(self, session: SessionDocument, round_number: BallotRound) -> None:
         if session.phase_deadline_at is not None and session.phase_deadline_at <= datetime.now(timezone.utc):
             return
         players = [player for player in PLAYERS if session.config.role_for(player) != "human"]
@@ -168,7 +165,14 @@ class AICoordinator:
                 self._wake[player] = wake
             task = asyncio.create_task(self._participate(session, round_number, player, position, wake))
             self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
+            task.add_done_callback(self._finished)
+
+    def _finished(self, task: asyncio.Task[None]) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            logger.error("Automated participant task failed", exc_info=task.exception())
+        if not self._tasks:
+            self._on_idle(self)
 
     async def _participate(
         self, session: SessionDocument, round_number: BallotRound, player: Player, position: int, wake: asyncio.Event

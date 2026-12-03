@@ -3,7 +3,7 @@ from datetime import datetime
 from bson import ObjectId
 from pymongo import ReturnDocument
 from pymongo.asynchronous.database import AsyncDatabase
-from pymongo.errors import CollectionInvalid, DuplicateKeyError
+from pymongo.errors import CollectionInvalid, DuplicateKeyError, OperationFailure
 
 from .config import Player
 from .models import BallotRound, MessageDocument, ParticipantDocument, Phase, ResultDocument, Round, SessionDocument, VoteDocument
@@ -18,9 +18,20 @@ class ExperimentRepository:
         self.results = database["results"]
 
     async def ensure_indexes(self) -> None:
-        await self.sessions.create_index(
-            "is_active", unique=True, partialFilterExpression={"is_active": True}
+        # Older normal sessions did not persist the demo flag. Include them in
+        # the new partial index before retiring the legacy global constraint.
+        await self.sessions.update_many(
+            {"config.demo_mode": {"$exists": False}}, {"$set": {"config.demo_mode": False}}
         )
+        await self.sessions.create_index(
+            [("is_active", 1), ("config.demo_mode", 1)], unique=True,
+            partialFilterExpression={"is_active": True, "config.demo_mode": False},
+        )
+        try:
+            await self.sessions.drop_index("is_active_1")
+        except OperationFailure as error:
+            if error.code != 27:  # IndexNotFound
+                raise
         await self.sessions.create_index("previous_session_id", unique=True, sparse=True)
         await self.participants.create_index([("session_id", 1), ("player", 1)], unique=True)
         await self.participants.create_index("token_hash", unique=True, sparse=True)
@@ -35,7 +46,7 @@ class ExperimentRepository:
             pass
 
     async def active_session(self) -> SessionDocument | None:
-        document = await self.sessions.find_one({"is_active": True})
+        document = await self.sessions.find_one({"is_active": True, "config.demo_mode": False})
         return SessionDocument.model_validate(document) if document else None
 
     async def session_by_id(self, session_id: ObjectId) -> SessionDocument | None:
@@ -48,7 +59,8 @@ class ExperimentRepository:
 
     async def pending_successor(self) -> SessionDocument | None:
         document = await self.sessions.find_one(
-            {"is_active": False, "previous_session_id": {"$exists": True}, "phase": "waiting", "abandoned_at": None}
+            {"is_active": False, "config.demo_mode": False, "previous_session_id": {"$exists": True},
+             "phase": "waiting", "abandoned_at": None}
         )
         return SessionDocument.model_validate(document) if document else None
 
@@ -95,8 +107,11 @@ class ExperimentRepository:
         fields = session.model_dump(by_alias=True)
         if session.previous_session_id is None:
             fields.pop("previous_session_id")
+        if session.config.demo_mode:
+            await self.sessions.insert_one(fields)
+            return session
         document = await self.sessions.find_one_and_update(
-            {"is_active": True},
+            {"is_active": True, "config.demo_mode": False},
             {"$setOnInsert": fields},
             upsert=True,
             return_document=ReturnDocument.AFTER,
@@ -156,9 +171,9 @@ class ExperimentRepository:
         )
         return result.modified_count == 1
 
-    async def find_participant(self, session_id: ObjectId, token_hash: str) -> ParticipantDocument | None:
+    async def find_participant(self, token_hash: str) -> ParticipantDocument | None:
         document = await self.participants.find_one(
-            {"session_id": session_id, "token_hash": token_hash, "participant_type": "human"}
+            {"token_hash": token_hash, "participant_type": "human"}
         )
         return ParticipantDocument.model_validate(document) if document else None
 

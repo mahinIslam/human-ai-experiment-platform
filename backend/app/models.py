@@ -108,6 +108,10 @@ class PublicSession(SessionState):
     tie_break_candidates: list[Player] = Field(default_factory=list)
 
 
+class DemoAvailability(BaseModel):
+    demo_mode: Literal[True] = True
+
+
 class PublicMessage(BaseModel):
     message_id: str
     round: Round

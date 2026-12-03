@@ -64,3 +64,8 @@ class ConnectionManager:
         for key in list(self._connections):
             if key[0] == session_id:
                 self._connections.pop(key).offer(ExperimentCreated(successor))
+
+    def retire_participant(self, session_id: str, player: Player) -> None:
+        connection = self._connections.pop((session_id, player), None)
+        if connection is not None:
+            connection.offer(None)

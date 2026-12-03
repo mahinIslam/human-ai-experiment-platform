@@ -17,7 +17,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from app.config import ExperimentConfig
 from app.database import create_client
-from app.models import ResultDocument, VoteDocument
+from app.models import ResultDocument, SessionDocument, VoteDocument
 from app.repositories import ExperimentRepository
 from app.sessions import ActionRejected, InvalidParticipantToken, RECOVERY_GRACE, SessionFull, SessionService
 from app.scoring import calculate_result
@@ -198,7 +198,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
 
         voting = await self.wait_for_phase("round_1_voting")
         self.assertIsNone(voting.phase_deadline_at)
-        self.assertIsNone(self.service._timer)
+        self.assertFalse(self.service._timers)
         await asyncio.sleep(1.05)
         self.assertEqual((await self.service.reconnect(joined.token)).session.phase, "round_1_voting")
         self.assertEqual(await self.repository.votes.count_documents({}), 0)
@@ -544,7 +544,7 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(archived.abandoned_at)
         self.assertEqual(await self.repository.votes.count_documents({"session_id": sid}), 1)
 
-    async def test_restart_replaces_only_an_unclaimed_waiting_session_after_config_change(self):
+    async def test_switching_demo_mode_keeps_the_normal_waiting_room(self):
         await self.service.initialize(configuration())
         prior = await self.service.snapshot()
         demo = configuration(demo_mode=True)
@@ -553,8 +553,68 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(joined.session.demo_mode)
         self.assertNotEqual(joined.session.session_id, prior.session_id)
         await self.service.initialize(configuration())
-        self.assertEqual((await self.service.snapshot()).session_id, joined.session.session_id)
+        self.assertEqual((await self.service.snapshot()).session_id, prior.session_id)
         self.assertEqual(await self.repository.sessions.count_documents({}), 2)
+
+    async def test_legacy_global_index_migrates_with_completed_normal_session(self):
+        sessions = self.repository.sessions
+        await sessions.create_index("is_active", unique=True, partialFilterExpression={"is_active": True})
+        now = datetime.now(timezone.utc)
+        legacy = SessionDocument(config=configuration(), created_at=now, phase="results", completed_at=now)
+        fields = legacy.model_dump(by_alias=True, exclude={"previous_session_id"})
+        del fields["config"]["demo_mode"]
+        await sessions.insert_one(fields)
+        await self.service.initialize(configuration(demo_mode=True))
+        self.assertEqual((await self.repository.active_session()).id, legacy.id)
+        first, second = await asyncio.gather(self.service.join(), self.service.join())
+        self.assertNotEqual(first.session.session_id, second.session.session_id)
+        self.assertEqual(await sessions.count_documents({"is_active": True}), 3)
+        with self.assertRaises(DuplicateKeyError):
+            await sessions.insert_one({**fields, "_id": ObjectId(), "config": configuration().model_dump()})
+        self.assertEqual((await self.repository.session_by_id(legacy.id)).phase, "results")
+
+    async def test_abandoned_demo_remains_available_by_token_after_backend_restart(self):
+        config = configuration(demo_mode=True)
+        await self.service.initialize(config)
+        prior = await self.service.join()
+        sid = ObjectId(prior.session.session_id)
+        connection = await self.service.connect(prior.token)
+        await self.service.disconnect(connection)
+        await self.service.close()
+        old = datetime.now(timezone.utc) - RECOVERY_GRACE * 2
+        await self.repository.sessions.update_one(
+            {"_id": sid}, {"$set": {"last_human_activity_at": old, "phase_deadline_at": old}}
+        )
+
+        restarted = SessionService(self.repository)
+        self.addAsyncCleanup(restarted.close)
+        await restarted.initialize(config)
+        newcomer = await restarted.join()
+        self.assertNotEqual(newcomer.session.session_id, str(sid))
+        self.assertEqual((await self.repository.session_by_id(sid)).phase, "waiting")
+        restored = await restarted.reconnect(prior.token)
+        self.assertEqual(restored.session.session_id, str(sid))
+        self.assertEqual(restored.session.phase, "round_1_discussion")
+        self.assertEqual((await restarted.reconnect(newcomer.token)).session, newcomer.session)
+        self.assertEqual(await self.repository.sessions.count_documents({}), 2)
+
+    async def test_demo_websockets_reject_another_sessions_commands(self):
+        await self.service.initialize(configuration(demo_mode=True))
+        first, second = await asyncio.gather(self.service.join(), self.service.join())
+        url = await self.websocket_url()
+        async with connect(url) as first_socket, connect(url) as second_socket:
+            for ws, joined in ((first_socket, first), (second_socket, second)):
+                await ws.send(json.dumps({"type": "authenticate", "token": joined.token}))
+                state = await self.read_ws_snapshot(ws, "A", "waiting")
+                self.assertEqual(state["session_id"], joined.session.session_id)
+            for action in ({"type": "chat", "text": "Other session"}, {"type": "vote", "candidate": "A"}):
+                await first_socket.send(json.dumps({**action, "session_id": second.session.session_id, "round": 1}))
+                error = json.loads(await asyncio.wait_for(first_socket.recv(), timeout=2))
+                self.assertEqual((error["type"], error["code"]), ("error", "wrong_session"))
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(second_socket.recv(), timeout=0.1)
+            self.assertEqual(await self.repository.messages.count_documents({}), 0)
+            self.assertEqual(await self.repository.votes.count_documents({}), 0)
 
     async def test_result_write_and_successor_activation_can_be_retried(self):
         await self.service.initialize(configuration("BC"))

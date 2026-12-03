@@ -1,8 +1,10 @@
 import asyncio
 import logging
 import secrets
+from base64 import urlsafe_b64encode
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from hmac import digest
 
 from bson import ObjectId
 from pydantic import ValidationError
@@ -14,6 +16,7 @@ from .connections import ConnectionManager, ParticipantConnection
 from .errors import ActionRejected
 from .models import (
     BallotRound,
+    DemoAvailability,
     JoinResponse,
     MessageDocument,
     ParticipantDocument,
@@ -66,6 +69,12 @@ def _token_hash(token: str) -> str:
     return sha256(token.encode("utf-8")).hexdigest()
 
 
+def _successor_token(token: str, successor_id: ObjectId) -> str:
+    # Derive the same capability on an HTTP retry without storing plaintext tokens.
+    key = digest(token.encode("ascii"), b"demo-successor:" + successor_id.binary, "sha256")
+    return urlsafe_b64encode(key).decode("ascii").rstrip("=")
+
+
 def _public_session(session: SessionDocument) -> PublicSession:
     return PublicSession(
         session_id=str(session.id),
@@ -82,14 +91,17 @@ class SessionService:
         self.repository = repository
         self._lock = asyncio.Lock()
         self._connections = ConnectionManager()
-        self._timer: asyncio.Task[None] | None = None
-        self._ai = AICoordinator(self)
+        self._timers: dict[ObjectId, asyncio.Task[None]] = {}
+        self._automated: dict[ObjectId, AICoordinator] = {}
         self._started_at = datetime.now(timezone.utc)
 
     async def initialize(self, config: ExperimentConfig) -> None:
         async with self._lock:
             self._config = config
             await self.repository.ensure_indexes()
+            if config.demo_mode:
+                # Restore existing demos by token when their visitors return.
+                return
             now = datetime.now(timezone.utc)
             session = await self._find_active_locked()
             if session is None:
@@ -103,17 +115,22 @@ class SessionService:
                 and not await self.repository.has_joined_human(session.id)
             ):
                 session = await self._replace_session_locked(session, now)
-            if session.phase in VOTING_PHASES and session.phase_deadline_at is not None:
-                # Resume in-progress legacy ballots without their old deadline.
-                session = await self.repository.transition_phase(session, session.phase, None, now) or session
-            if session.phase == "waiting" and not await self.repository.open_human_slot(session.id):
-                await self._start_waiting_session(session, now)
-            elif session.phase in VOTING_PHASES and await self.repository.round_has_all_votes(
-                session.id, PHASE_ROUND[session.phase]
-            ):
-                await self._transition_locked(session, now)
-            else:
-                self._schedule(session)
+            await self._resume_locked(session)
+
+    async def _resume_locked(self, session: SessionDocument) -> SessionDocument:
+        now = datetime.now(timezone.utc)
+        if session.phase in VOTING_PHASES and session.phase_deadline_at is not None:
+            session = await self.repository.transition_phase(session, session.phase, None, now) or session
+        if session.phase_deadline_at is not None and session.phase_deadline_at <= now:
+            return await self._transition_locked(session, now) or session
+        if session.phase == "waiting" and not await self.repository.open_human_slot(session.id):
+            return await self._start_waiting_session(session, now) or session
+        if session.phase in VOTING_PHASES and await self.repository.round_has_all_votes(
+            session.id, PHASE_ROUND[session.phase]
+        ):
+            return await self._transition_locked(session, now) or session
+        self._schedule(session)
+        return session
 
     async def _ensure_slots(self, session: SessionDocument) -> None:
         for player in session.config.slot_types:
@@ -143,39 +160,52 @@ class SessionService:
 
     async def close(self) -> None:
         async with self._lock:
-            timer, self._timer = self._timer, None
-            pending = self._ai.cancel_pending()
-            if timer is not None:
+            pending = list(self._timers.values())
+            for timer in pending:
                 timer.cancel()
-                pending.append(timer)
+            for coordinator in self._automated.values():
+                pending.extend(coordinator.cancel_pending())
+            self._timers.clear()
+            self._automated.clear()
         await asyncio.gather(*pending, return_exceptions=True)
 
-    async def snapshot(self) -> PublicSession:
+    async def snapshot(self) -> PublicSession | DemoAvailability:
         async with self._lock:
+            if self._config.demo_mode:
+                return DemoAvailability()
             return _public_session(await self._active_session())
 
     async def join(self) -> JoinResponse:
         async with self._lock:
+            if self._config.demo_mode:
+                session = await self.repository.get_or_create_session(
+                    SessionDocument(config=self._config, created_at=datetime.now(timezone.utc))
+                )
+                await self._ensure_slots(session)
+                return await self._claim_waiting_slot_locked(session, secrets.token_urlsafe(32))
+
             session = await self._active_session()
             if await self._can_recover_locked(session, datetime.now(timezone.utc)):
                 session = await self._replace_session_locked(session, datetime.now(timezone.utc))
-            slot = await self.repository.open_human_slot(session.id) if session.phase == "waiting" else None
-            if slot is None:
-                raise SessionFull
+            return await self._claim_waiting_slot_locked(session, secrets.token_urlsafe(32))
 
-            token = secrets.token_urlsafe(32)
-            await self.repository.touch_participant_activity(session.id, datetime.now(timezone.utc))
-            # Reserve the revision first so issuing a token requires no further database write.
-            session = await self.repository.increment_revision(session.id)
-            if not await self.repository.claim_slot(slot.id, _token_hash(token), datetime.now(timezone.utc)):
-                raise SessionFull
-            if not await self.repository.open_human_slot(session.id):
-                updated = await self._start_waiting_session(session, datetime.now(timezone.utc))
-                if updated is not None:
-                    return JoinResponse(player=slot.player, token=token, session=await self._snapshot(updated))
-            snapshot = await self._snapshot(session)
-            self._connections.broadcast(snapshot)
-            return JoinResponse(player=slot.player, token=token, session=snapshot)
+    async def _claim_waiting_slot_locked(self, session: SessionDocument, token: str) -> JoinResponse:
+        slot = await self.repository.open_human_slot(session.id) if session.phase == "waiting" else None
+        if slot is None:
+            raise SessionFull
+
+        now = datetime.now(timezone.utc)
+        await self.repository.touch_participant_activity(session.id, now)
+        session = await self.repository.increment_revision(session.id)
+        if not await self.repository.claim_slot(slot.id, _token_hash(token), now):
+            raise SessionFull
+        if not await self.repository.open_human_slot(session.id):
+            updated = await self._start_waiting_session(session, now)
+            if updated is not None:
+                return JoinResponse(player=slot.player, token=token, session=await self._snapshot(updated))
+        snapshot = await self._snapshot(session)
+        self._connections.broadcast(snapshot)
+        return JoinResponse(player=slot.player, token=token, session=snapshot)
 
     async def _start_waiting_session(self, session: SessionDocument, now: datetime) -> SessionDocument | None:
         if not session.config.demo_mode:
@@ -214,10 +244,14 @@ class SessionService:
                 )
 
     async def _authenticate_locked(self, token: str) -> ParticipantSession:
-        session = await self._active_session()
-        participant = await self.repository.find_participant(session.id, _token_hash(token))
+        participant = await self.repository.find_participant(_token_hash(token))
         if participant is None:
             raise InvalidParticipantToken
+        session = await self.repository.session_by_id(participant.session_id)
+        if session is None or not session.is_active:
+            raise InvalidParticipantToken
+        if session.config.demo_mode and session.id not in self._timers and session.id not in self._automated:
+            session = await self._resume_locked(session)
         await self.repository.touch_participant_activity(session.id, datetime.now(timezone.utc))
         return ParticipantSession(player=participant.player, session=await self._snapshot(session))
 
@@ -237,8 +271,9 @@ class SessionService:
                 raise ActionRejected("invalid_chat", "Enter a message of 1–1000 characters") from None
             updated = await self.repository.increment_revision(session.id)
             await self.repository.add_message(message)
-            if session.config.role_for(player) == "human":
-                self._ai.respond_to_human(message)
+            coordinator = self._automated.get(session.id)
+            if coordinator is not None and session.config.role_for(player) == "human":
+                coordinator.respond_to_human(message)
             self._connections.broadcast(await self._snapshot(updated))
 
     async def submit_vote(
@@ -265,8 +300,10 @@ class SessionService:
         self, session_id: str, player: Player, round_number: BallotRound, allowed_phases: set[str],
         connection: ParticipantConnection | None,
     ) -> tuple[SessionDocument, datetime]:
-        session = await self._active_session()
-        if str(session.id) != session_id:
+        if connection is not None and connection.session_id != session_id:
+            raise ActionRejected("wrong_session", "The experiment has changed")
+        session = await self.repository.session_by_id(ObjectId(session_id))
+        if session is None or not session.is_active:
             raise ActionRejected("wrong_session", "The experiment has changed")
         if connection is not None:
             if (
@@ -286,14 +323,16 @@ class SessionService:
             raise ActionRejected("deadline_passed", "The phase deadline has passed")
         return session, now
 
-    async def start_new(self, session_id: ObjectId, token: str) -> PublicSession:
+    async def start_new(self, session_id: ObjectId, token: str) -> PublicSession | JoinResponse:
         async with self._lock:
-            participant = await self.repository.find_participant(session_id, _token_hash(token))
-            if participant is None:
+            participant = await self.repository.find_participant(_token_hash(token))
+            if participant is None or participant.session_id != session_id:
                 raise InvalidParticipantToken
             completed = await self.repository.session_by_id(session_id)
             if completed is None or completed.phase != "results":
                 raise ActionRejected("not_completed", "The experiment is still in progress")
+            if completed.config.demo_mode:
+                return await self._restart_demo_locked(completed, participant.player, token)
 
             active = await self._active_session()
             if active.id == completed.id:
@@ -306,12 +345,34 @@ class SessionService:
             self._connections.end_session(str(completed.id), snapshot)
             return snapshot
 
+    async def _restart_demo_locked(self, completed: SessionDocument, player: Player, token: str) -> JoinResponse:
+        config = self._config if self._config.demo_mode else completed.config
+        successor = await self.repository.prepare_successor(
+            SessionDocument(config=config, created_at=datetime.now(timezone.utc), previous_session_id=completed.id)
+        )
+        if not successor.config.demo_mode or successor.abandoned_at is not None:
+            raise InvalidParticipantToken
+        if not successor.is_active and successor.phase == "waiting":
+            # An older deployment could stop after staging the successor.
+            successor = await self.repository.activate_successor(successor)
+        new_token = _successor_token(token, successor.id)
+        participant = await self.repository.find_participant(_token_hash(new_token))
+        if participant is None:
+            await self._ensure_slots(successor)
+            joined = await self._claim_waiting_slot_locked(successor, new_token)
+        else:
+            restored = await self._authenticate_locked(new_token)
+            joined = JoinResponse(token=new_token, **restored.model_dump())
+        await self.repository.archive_session(completed.id)
+        self._connections.retire_participant(str(completed.id), player)
+        return joined
+
     async def advance_phase(self, expected: SessionDocument) -> bool:
         async with self._lock:
-            session = await self._active_session()
-            if (session.id, session.phase, session.phase_deadline_at) != (
-                expected.id, expected.phase, expected.phase_deadline_at
-            ):
+            session = await self.repository.session_by_id(expected.id)
+            if session is None or not session.is_active or (
+                session.phase, session.phase_deadline_at
+            ) != (expected.phase, expected.phase_deadline_at):
                 return False
             now = datetime.now(timezone.utc)
             deadline = session.phase_deadline_at
@@ -345,22 +406,40 @@ class SessionService:
         return session
 
     def _schedule(self, session: SessionDocument) -> None:
-        self._ai.schedule(session, PHASE_ROUND.get(session.phase))
-        if self._timer is not None and self._timer is not asyncio.current_task():
-            self._timer.cancel()
-        self._timer = None
+        self._cancel_runtime(session.id)
+        round_number = PHASE_ROUND.get(session.phase)
+        if round_number is not None and (session.config.demo_mode or "ai" in session.config.slot_types.values()):
+            coordinator = AICoordinator(self, lambda idle: self._forget_coordinator(session.id, idle))
+            self._automated[session.id] = coordinator
+            coordinator.schedule(session, round_number)
         if session.phase_deadline_at is not None and session.phase in DISCUSSION_PHASES | {"waiting"}:
-            self._timer = asyncio.create_task(self._run_timer(session, session.phase_deadline_at))
+            self._timers[session.id] = asyncio.create_task(self._run_timer(session, session.phase_deadline_at))
+
+    def _cancel_runtime(self, session_id: ObjectId) -> None:
+        coordinator = self._automated.pop(session_id, None)
+        if coordinator is not None:
+            coordinator.cancel_pending()
+        timer = self._timers.pop(session_id, None)
+        if timer is not None and timer is not asyncio.current_task():
+            timer.cancel()
+
+    def _forget_coordinator(self, session_id: ObjectId, coordinator: AICoordinator) -> None:
+        if self._automated.get(session_id) is coordinator:
+            del self._automated[session_id]
 
     async def _run_timer(self, expected: SessionDocument, deadline: datetime) -> None:
-        while True:
-            await asyncio.sleep(max(0, (deadline - datetime.now(timezone.utc)).total_seconds()))
-            try:
-                if await self.advance_phase(expected) or datetime.now(timezone.utc) >= deadline:
-                    return
-            except PyMongoError:
-                logger.warning("Could not advance the expired phase. Retrying in one second.")
-                await asyncio.sleep(1)
+        try:
+            while True:
+                await asyncio.sleep(max(0, (deadline - datetime.now(timezone.utc)).total_seconds()))
+                try:
+                    if await self.advance_phase(expected) or datetime.now(timezone.utc) >= deadline:
+                        return
+                except PyMongoError:
+                    logger.warning("Could not advance the expired phase. Retrying in one second.")
+                    await asyncio.sleep(1)
+        finally:
+            if self._timers.get(expected.id) is asyncio.current_task():
+                del self._timers[expected.id]
 
     async def _active_session(self) -> SessionDocument:
         session = await self._find_active_locked()
@@ -380,14 +459,16 @@ class SessionService:
         )
 
     async def _replace_session_locked(self, previous: SessionDocument, now: datetime) -> SessionDocument:
+        config = previous.config if self._config.demo_mode else self._config
         successor = await self.repository.prepare_successor(
-            SessionDocument(config=self._config, created_at=now, previous_session_id=previous.id, is_active=False)
+            SessionDocument(config=config, created_at=now, previous_session_id=previous.id, is_active=False)
         )
         await self._ensure_slots(successor)
         if previous.phase == "results":
             await self.repository.archive_session(previous.id)
         else:
             await self.repository.abandon_session(previous.id, now)
+        self._cancel_runtime(previous.id)
         successor = await self.repository.activate_successor(successor)
         self._schedule(successor)
         return successor

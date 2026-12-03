@@ -4,7 +4,7 @@ from typing import Annotated
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
-from .models import JoinResponse, NewExperimentRequest, PublicSession, ReconnectRequest, ReconnectResponse
+from .models import DemoAvailability, JoinResponse, NewExperimentRequest, PublicSession, ReconnectRequest, ReconnectResponse
 from .sessions import ActionRejected, InvalidParticipantToken, SessionFull, SessionService
 
 router = APIRouter(prefix="/api/session", tags=["session"])
@@ -20,7 +20,7 @@ Sessions = Annotated[SessionService, Depends(get_sessions)]
 
 
 @router.get("")
-async def snapshot(sessions: Sessions) -> PublicSession:
+async def snapshot(sessions: Sessions) -> PublicSession | DemoAvailability:
     return await sessions.snapshot()
 
 
@@ -41,7 +41,7 @@ async def reconnect(body: ReconnectRequest, sessions: Sessions) -> ReconnectResp
 
 
 @router.post("/new")
-async def new_experiment(body: NewExperimentRequest, sessions: Sessions) -> PublicSession:
+async def new_experiment(body: NewExperimentRequest, sessions: Sessions) -> PublicSession | JoinResponse:
     try:
         return await sessions.start_new(ObjectId(body.session_id), body.token)
     except InvalidParticipantToken:

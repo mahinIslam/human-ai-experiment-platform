@@ -2,7 +2,7 @@ import { useEffect, useReducer, useRef, useState } from 'react';
 import { experimentSocket, sessionRequest } from './experimentApi.js';
 
 const TOKEN_KEY = 'group-decision-token';
-const EXPIRED = 'Your previous session is no longer available. You can join again when a slot is open.';
+const EXPIRED = 'Your previous session is no longer available. You can join a new experiment.';
 const NEW_EXPERIMENT = 'A new experiment is ready. Join when you’re ready.';
 
 function storedToken() {
@@ -68,6 +68,17 @@ export function useExperiment() {
     setNotice(message);
   }
 
+  function adoptSession(data, offset) {
+    sessionId.current = data.session.session_id;
+    storeToken(data.token);
+    setServerOffset(offset);
+    setParticipant({ player: data.player, session: data.session });
+    setConnection('connecting');
+    setVotedRounds([]);
+    clearPending();
+    setToken(data.token);
+  }
+
   useEffect(() => {
     if (!token) return;
     const controller = new AbortController();
@@ -107,12 +118,13 @@ export function useExperiment() {
       }
 
       const ws = currentSocket;
+      const restoredSessionId = sessionId.current;
       handshakeTimer = window.setTimeout(() => ws.close(), 8000);
       ws.onopen = () => {
         if (active) ws.send(JSON.stringify({ type: 'authenticate', token }));
       };
       ws.onmessage = ({ data }) => {
-        if (!active) return;
+        if (!active || sessionId.current !== restoredSessionId) return;
         let event;
         try {
           event = JSON.parse(data);
@@ -144,7 +156,7 @@ export function useExperiment() {
       ws.onclose = ({ code }) => {
         window.clearTimeout(handshakeTimer);
         if (socket.current === ws) socket.current = null;
-        if (!active) return;
+        if (!active || sessionId.current !== restoredSessionId) return;
         clearPending();
         if (code === 4001) setConnection('replaced');
         else if (code === 4002) leaveSession(NEW_EXPERIMENT);
@@ -169,12 +181,7 @@ export function useExperiment() {
     setNotice('');
     try {
       const { data, serverOffset: offset } = await sessionRequest('join');
-      sessionId.current = data.session.session_id;
-      storeToken(data.token);
-      setServerOffset(offset);
-      setParticipant({ player: data.player, session: data.session });
-      setConnection('connecting');
-      setToken(data.token);
+      adoptSession(data, offset);
     } catch (failure) {
       setError(failure.status === 409
         ? 'This experiment is full or already underway. Try again when a new one opens.'
@@ -188,8 +195,9 @@ export function useExperiment() {
     setBusy(true);
     setError('');
     try {
-      await sessionRequest('new', { token, session_id: participant.session.session_id });
-      leaveSession(NEW_EXPERIMENT);
+      const { data, serverOffset: offset } = await sessionRequest('new', { token, session_id: participant.session.session_id });
+      if (data.token) adoptSession(data, offset);
+      else leaveSession(NEW_EXPERIMENT);
     } catch (failure) {
       if (failure.status === 401) leaveSession(EXPIRED);
       else setError('Could not start a new experiment. Please try again.');
