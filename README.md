@@ -86,5 +86,7 @@ The [GitHub Actions workflow](.github/workflows/pages.yml) builds the frontend f
 The [Render blueprint](render.yaml) configures a single FastAPI worker with WebSocket support and loads [config.public.yml](config.public.yml). Set `MONGODB_URI` as a secret using a separate MongoDB Atlas database. Set `ALLOWED_ORIGINS` to the Pages origin, such as `https://mahinislam.github.io`. The frontend uses WSS for an HTTPS backend. The blueprint requires a manual backend deploy. Public availability has not been verified.
 
 ## Application Preview
+<img width="1536" height="1024" alt="Group Decision Experiment Interface" src="https://github.com/user-attachments/assets/06b372cd-aefc-48f9-a7bf-c39fc4b3ab9c" />
+
 
 ![Screenshots of the welcome screen, waiting room, group discussion, voting, and final results](application-preview.png)
