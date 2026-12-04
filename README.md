@@ -88,5 +88,3 @@ The [Render blueprint](render.yaml) configures a single FastAPI worker with WebS
 ## Application Preview
 <img width="1536" height="1024" alt="Group Decision Experiment Interface" src="https://github.com/user-attachments/assets/06b372cd-aefc-48f9-a7bf-c39fc4b3ab9c" />
 
-
-![Screenshots of the welcome screen, waiting room, group discussion, voting, and final results](application-preview.png)
