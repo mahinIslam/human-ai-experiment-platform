@@ -513,6 +513,12 @@ class SessionTests(unittest.IsolatedAsyncioTestCase):
         await self.service.submit_vote(sid, "A", 3, "B")
         self.assertEqual((await self.service.reconnect(joined[0].token)).voted_rounds, [1, 2, 3])
         await self.service.submit_vote(sid, "B", 3, "C")
+        waiting = await self.service.reconnect(joined[1].token)
+        self.assertEqual(waiting.session.phase, "tie_break_voting")
+        self.assertEqual(waiting.voted_rounds, [1, 2, 3])
+        self.assertIsNone(await self.repository.final_result(ObjectId(sid)))
+        with self.assertRaisesRegex(ActionRejected, "already recorded"):
+            await self.service.submit_vote(sid, "B", 3, "B")
         await self.service.submit_vote(sid, "C", 3, "B")
         final = (await self.service.reconnect(joined[2].token)).session.result
         self.assertEqual((final.method, final.decision_maker), ("tie_break", "B"))

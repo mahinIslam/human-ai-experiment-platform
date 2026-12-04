@@ -151,8 +151,8 @@ export function Voting({ round, tieBreak, player, players, voted, pending, disab
       {voted ? (
         <div className="vote-confirmation" role="status">
           <div className="screen-icon"><Icon name="check" /></div>
-          <h2>Vote recorded</h2>
-          <p>Waiting for the other votes. You can keep this tab open.</p>
+          <h2>Your vote has been recorded</h2>
+          <p>Waiting for the remaining participants.</p>
         </div>
       ) : (
         <form className="vote-form" onSubmit={(event) => {
