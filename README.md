@@ -79,11 +79,6 @@ docker compose -p experiment-readme-check down
 
 The Docker production build and **40 regression tests passed**, covering all three experimental conditions in both modes, reconnection, isolation, automated conversation, and result calculation. Two simultaneous browser runs also completed successfully. Automated conversation is limited to cues recognized by the rule set. An unfinished normal experiment can wait for missing ballots until participants return or inactive-session recovery allows a fresh run.
 
-## Public Deployment
-
-The [GitHub Actions workflow](.github/workflows/pages.yml) builds the frontend for GitHub Pages at `/human-ai-experiment-platform/`. Select **GitHub Actions** as the Pages source and set the repository variable `VITE_API_ORIGIN` to the backend’s HTTPS origin.
-
-The [Render blueprint](render.yaml) configures a single FastAPI worker with WebSocket support and loads [config.public.yml](config.public.yml). Set `MONGODB_URI` as a secret using a separate MongoDB Atlas database. Set `ALLOWED_ORIGINS` to the Pages origin, such as `https://mahinislam.github.io`. The frontend uses WSS for an HTTPS backend. The blueprint requires a manual backend deploy. Public availability has not been verified.
 
 ## Application Preview
 <img width="1536" height="1024" alt="Group Decision Experiment Interface" src="https://github.com/user-attachments/assets/06b372cd-aefc-48f9-a7bf-c39fc4b3ab9c" />
